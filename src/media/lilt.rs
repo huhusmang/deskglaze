@@ -149,23 +149,31 @@ fn lyric_meta(file: &CachedFile) -> (String, String) {
     (title, artist)
 }
 
-fn artist_matches(a: &str, b: &str) -> bool {
+/// 0 是完全匹配或合作歌手集合相同，1 是包含/部分歌手匹配；越小越可信。
+fn artist_match(a: &str, b: &str) -> Option<u8> {
     let (full_a, full_b) = (norm(a), norm(b));
     if full_a.is_empty() || full_b.is_empty() {
-        return false;
-    }
-    let long_enough = full_a.chars().count() >= 2 && full_b.chars().count() >= 2;
-    if full_a == full_b || long_enough && (full_a.contains(&full_b) || full_b.contains(&full_a)) {
-        return true;
+        return None;
     }
     let split = |s: &str| {
-        s.split(['/', '／', ',', '，', '、', ';', '；', '&', '＆'])
+        let mut parts = s
+            .split(['/', '／', ',', '，', '、', ';', '；', '&', '＆'])
             .map(norm)
             .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        parts.sort_unstable();
+        parts.dedup();
+        parts
     };
     let (left, right) = (split(a), split(b));
-    left.iter().any(|x| right.contains(x))
+    if full_a == full_b || !left.is_empty() && left == right {
+        return Some(0);
+    }
+    let long_enough = full_a.chars().count() >= 2 && full_b.chars().count() >= 2;
+    if long_enough && (full_a.contains(&full_b) || full_b.contains(&full_a)) {
+        return Some(1);
+    }
+    left.iter().any(|x| right.contains(x)).then_some(1)
 }
 
 fn title_matches(a: &str, b: &str) -> bool {
@@ -173,7 +181,7 @@ fn title_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// 返回 (标题是否原样相等, 是否知道时长, 时长差)。越小越像。
+/// 返回 (标题是否原样相等, 歌手是否精确匹配, 是否不知道时长, 时长差)。越小越像。
 fn score(
     cand_title: &str,
     cand_artist: &str,
@@ -181,10 +189,11 @@ fn score(
     artist: &str,
     title: &str,
     dur: f64,
-) -> Option<(u8, u8, f64)> {
-    if !title_matches(cand_title, title) || !artist_matches(cand_artist, artist) {
+) -> Option<(u8, u8, u8, f64)> {
+    if !title_matches(cand_title, title) {
         return None;
     }
+    let artist_exact = artist_match(cand_artist, artist)?;
     let diff = match cand_dur.filter(|d| *d > 0.) {
         Some(d) if dur > 0. => {
             let diff = (d - dur).abs();
@@ -196,7 +205,7 @@ fn score(
         _ => f64::INFINITY,
     };
     let exact = cand_title.trim().to_lowercase() == title.trim().to_lowercase();
-    Some((u8::from(!exact), u8::from(diff.is_infinite()), diff))
+    Some((u8::from(!exact), artist_exact, u8::from(diff.is_infinite()), diff))
 }
 
 fn instrumental(text: &str) -> bool {
@@ -259,7 +268,7 @@ fn find(
     }
     files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-    let mut best: Option<((u8, u8, f64), Sheet)> = None;
+    let mut best: Option<((u8, u8, u8, f64), Sheet)> = None;
     for (_, path, id) in files {
         let Some(data) = read_file(&path, MAX_LYRIC) else {
             continue;
@@ -269,7 +278,7 @@ fn find(
         };
         let mut matched = None;
         if let Some(meta) = index.get(&id) {
-            let identity = title_matches(&meta.name, title) && artist_matches(&meta.artist, artist);
+            let identity = title_matches(&meta.name, title) && artist_match(&meta.artist, artist).is_some();
             if identity && meta.duration > 0. && dur > 0. && (meta.duration - dur).abs() > 2.5 {
                 continue;
             }
@@ -295,7 +304,7 @@ fn find(
             if better {
                 if let Some(sheet) = sheet_of(&file) {
                     best = Some((s, sheet));
-                    if s.0 == 0 && s.1 == 0 && s.2 == 0. {
+                    if s.0 == 0 && s.1 == 0 && s.2 == 0 && s.3 == 0. {
                         break;
                     }
                 }
@@ -305,17 +314,35 @@ fn find(
     best.map(|(_, sheet)| sheet)
 }
 
-fn stamp(folder: &Path) -> Option<(usize, u128)> {
-    let mut count = 0;
-    let mut latest = 0;
-    for entry in std::fs::read_dir(folder).ok()?.flatten().take(MAX_FILES) {
-        count += 1;
-        if let Ok(at) = entry.metadata().and_then(|m| m.modified()) {
-            let ms = at.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            latest = latest.max(ms);
+fn file_time(meta: &std::fs::Metadata) -> (u64, u128) {
+    let at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), at)
+}
+
+/// 记录每个文件和索引自身的大小与修改时间；任一文件变化都会改变状态。
+fn stamp(folder: &Path, index_path: &Path) -> Vec<(String, u64, u128)> {
+    let mut state = Vec::new();
+    if let Ok(meta) = std::fs::metadata(index_path) {
+        let (len, at) = file_time(&meta);
+        state.push(("cached-tracks.json".to_owned(), len, at));
+    }
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten().take(MAX_FILES) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let (len, at) = file_time(&meta);
+            state.push((entry.file_name().to_string_lossy().into_owned(), len, at));
         }
     }
-    Some((count, latest))
+    state.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    state
 }
 
 /// 切歌后 Lilt 写入歌词缓存可能有延迟；在仍播放同一首歌时短暂重试。
@@ -323,7 +350,7 @@ pub(super) fn lookup(artist: &str, title: &str, dur: f64) -> Option<Sheet> {
     let appdata = roaming()?.join("Lilt");
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let folder = lyrics_dir(&appdata, local.as_deref())?;
-    let index = track_index(&appdata);
+    let index_path = appdata.join("cached-tracks.json");
     let mut seen = None;
     for attempt in 0..8 {
         if attempt != 0 {
@@ -334,11 +361,12 @@ pub(super) fn lookup(artist: &str, title: &str, dur: f64) -> Option<Sheet> {
                 return None;
             }
         }
-        let now = stamp(&folder);
-        if attempt != 0 && now == seen {
+        let state = stamp(&folder, &index_path);
+        if attempt != 0 && attempt != 7 && seen.as_ref() == Some(&state) {
             continue;
         }
-        seen = now;
+        seen = Some(state);
+        let index = track_index(&appdata);
         if let Some(sheet) = find(&folder, &index, artist, title, dur) {
             return Some(sheet);
         }
@@ -469,6 +497,39 @@ mod tests {
         index.clear();
         let sheet = find(&folder, &index, "A", "Song", 100.).unwrap();
         assert_eq!(sheet.0[0].1, "Old");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prefers_exact_artist_over_name_containment() {
+        let root = temp("artist");
+        let folder = root.join("lyrics");
+        let now = SystemTime::now();
+        write_lyric_at(&folder, 707, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song]\n[ar:王菲菲]\n[0,500]Wrong(0,500)\"/></QrcInfos>", now - Duration::from_secs(1));
+        write_lyric_at(&folder, 708, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song]\n[ar:王菲]\n[0,500]Right(0,500)\"/></QrcInfos>", now - Duration::from_secs(10));
+        let mut index = HashMap::new();
+        index.insert(707, TrackMeta { name: "Song".into(), artist: "王菲菲".into(), duration: 100. });
+        index.insert(708, TrackMeta { name: "Song".into(), artist: "王菲".into(), duration: 100. });
+        let sheet = find(&folder, &index, "王菲", "Song", 100.).unwrap();
+        assert_eq!(sheet.0[0].1, "Right");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamp_tracks_individual_file_and_index_changes() {
+        let root = temp("stamp");
+        let folder = root.join("lyrics");
+        let index = root.join("cached-tracks.json");
+        let future = SystemTime::now() + Duration::from_secs(3600);
+        write_lyric_at(&folder, 808, "", "one", future);
+        write_lyric_at(&folder, 809, "", "two", future - Duration::from_secs(60));
+        std::fs::write(&index, "{}").unwrap();
+        let first = stamp(&folder, &index);
+        write_lyric_at(&folder, 809, "", "changed", future - Duration::from_secs(30));
+        let second = stamp(&folder, &index);
+        assert_ne!(first, second);
+        std::fs::write(&index, "{\"tracks\":[]}").unwrap();
+        assert_ne!(second, stamp(&folder, &index));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
