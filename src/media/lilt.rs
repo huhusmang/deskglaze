@@ -259,7 +259,7 @@ fn find(
     }
     files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-    let mut best: Option<((u8, u8, f64), CachedFile)> = None;
+    let mut best: Option<((u8, u8, f64), Sheet)> = None;
     for (_, path, id) in files {
         let Some(data) = read_file(&path, MAX_LYRIC) else {
             continue;
@@ -269,6 +269,10 @@ fn find(
         };
         let mut matched = None;
         if let Some(meta) = index.get(&id) {
+            let identity = title_matches(&meta.name, title) && artist_matches(&meta.artist, artist);
+            if identity && meta.duration > 0. && dur > 0. && (meta.duration - dur).abs() > 2.5 {
+                continue;
+            }
             matched = score(
                 &meta.name,
                 &meta.artist,
@@ -289,14 +293,16 @@ fn find(
         if let Some(s) = matched {
             let better = best.as_ref().is_none_or(|(b, _)| s < *b);
             if better {
-                best = Some((s, file));
-            }
-            if s.0 == 0 || (s.1 == 0 && s.2 <= 1.0) {
-                break;
+                if let Some(sheet) = sheet_of(&file) {
+                    best = Some((s, sheet));
+                    if s.0 == 0 && s.1 == 0 && s.2 == 0. {
+                        break;
+                    }
+                }
             }
         }
     }
-    best.and_then(|(_, file)| sheet_of(&file))
+    best.map(|(_, sheet)| sheet)
 }
 
 fn stamp(folder: &Path) -> Option<(usize, u128)> {
@@ -355,6 +361,15 @@ mod tests {
         std::fs::create_dir_all(folder).unwrap();
         let body = serde_json::json!({"lrc": lrc, "translation": "", "timed": timed});
         std::fs::write(folder.join(format!("{id}.json")), body.to_string()).unwrap();
+    }
+
+    fn write_lyric_at(folder: &Path, id: i64, lrc: &str, timed: &str, at: SystemTime) {
+        write_lyric(folder, id, lrc, timed);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(folder.join(format!("{id}.json")))
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(at)).unwrap();
     }
 
     #[test]
@@ -416,6 +431,43 @@ mod tests {
         index.insert(404, TrackMeta { name: "Pure".into(), artist: "A".into(), duration: 80. });
         let sheet = find(&folder, &index, "A", "Pure", 80.).unwrap();
         assert!(sheet.0.is_empty() && sheet.1.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn indexed_duration_conflict_does_not_fall_back_to_lyric_tags() {
+        let root = temp("duration");
+        let folder = root.join("lyrics");
+        write_lyric(&folder, 505, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song]\n[ar:A]\n[0,500]La(0,500)\"/></QrcInfos>");
+        let mut index = HashMap::new();
+        index.insert(505, TrackMeta { name: "Song".into(), artist: "A".into(), duration: 201. });
+        assert!(find(&folder, &index, "A", "Song", 100.).is_none());
+        assert!(find(&folder, &index, "A", "Song", 201.).is_some());
+
+        // 索引仅因歌名不匹配而失败时，仍允许使用歌词标签回退。
+        index.insert(505, TrackMeta { name: "Other".into(), artist: "A".into(), duration: 201. });
+        assert!(find(&folder, &index, "A", "Song", 100.).is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skips_empty_candidate_and_prefers_exact_duration() {
+        let root = temp("candidates");
+        let folder = root.join("lyrics");
+        let now = SystemTime::now();
+        let older = now - Duration::from_secs(10);
+        let newer = now - Duration::from_secs(1);
+        write_lyric_at(&folder, 606, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song (Clean)]\n[ar:A]\n[0,500]Old(0,500)\"/></QrcInfos>", older);
+        write_lyric_at(&folder, 607, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song (Clean)]\n[ar:A]\n[0,500]New(0,500)\"/></QrcInfos>", newer);
+        let mut index = HashMap::new();
+        index.insert(606, TrackMeta { name: "Song".into(), artist: "A".into(), duration: 100. });
+        let sheet = find(&folder, &index, "A", "Song", 100.).unwrap();
+        assert_eq!(sheet.0[0].1, "Old");
+
+        // 评分相同的新文件只有元数据没有歌词时，继续尝试较旧的候选。
+        write_lyric_at(&folder, 607, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song (Clean)]\n[ar:A]\n\"/></QrcInfos>", newer);
+        let sheet = find(&folder, &index, "A", "Song", 100.).unwrap();
+        assert_eq!(sheet.0[0].1, "Old");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
