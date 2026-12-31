@@ -1,5 +1,5 @@
 //! 正在播放：订阅系统媒体会话事件，网易云没有会话时补读本地状态；没有插件用到且窗口预览没打开时线程不启动。
-//! 歌词优先用播放器自己的：QQ 音乐读它本地的歌词缓存（qrc.rs），网易云按它日志里的歌曲编号取（ncm.rs，进度和时长也从那里来）；
+//! 歌词优先用播放器自己的：QQ 音乐读它本地的歌词缓存（qrc.rs），Lilt 读它缓存里的歌词（lilt.rs），网易云按它日志里的歌曲编号取（ncm.rs，进度和时长也从那里来）；
 //! 其余的找本地 lyrics\歌手 - 歌名.lrc；插件写明 lyrics=online 时才联网查询（QQ 音乐、酷狗、lrclib.net）并缓存到本地。
 use crate::tasks::Pixels;
 use std::path::PathBuf;
@@ -423,6 +423,7 @@ fn has_cover(s: &Session) -> bool {
         .is_some_and(|n| n > 0)
 }
 
+mod lilt;
 mod players;
 mod soda;
 pub(crate) mod timed;
@@ -963,6 +964,11 @@ fn tidy(mut v: Vec<(f64, String)>, title: &str) -> Vec<(f64, String)> {
 fn lyrics(app: &str, artist: &str, title: &str, dur: f64, ncm_id: Option<&str>) -> timed::Sheet {
     let player = player_id(app);
     if let Some(sheet) = sources::local(&dir(), &player, artist, title) { return sheet; }
+    if player == "lilt" {
+        if let Some(sheet) = lilt::lookup(artist, title, dur) {
+            return if sheet.1.is_empty() { (tidy(sheet.0, title), Default::default()) } else { sheet };
+        }
+    }
     if player == "sodamusic" {
         if let Some(sheet) = soda::lookup(artist, title, dur) { return sheet; }
     }
