@@ -458,14 +458,15 @@ mod tests {
         let older = now - Duration::from_secs(10);
         let newer = now - Duration::from_secs(1);
         write_lyric_at(&folder, 606, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song (Clean)]\n[ar:A]\n[0,500]Old(0,500)\"/></QrcInfos>", older);
-        write_lyric_at(&folder, 607, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song (Clean)]\n[ar:A]\n[0,500]New(0,500)\"/></QrcInfos>", newer);
+        write_lyric_at(&folder, 607, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song]\n[ar:A]\n[0,500]New(0,500)\"/></QrcInfos>", newer);
         let mut index = HashMap::new();
         index.insert(606, TrackMeta { name: "Song".into(), artist: "A".into(), duration: 100. });
         let sheet = find(&folder, &index, "A", "Song", 100.).unwrap();
         assert_eq!(sheet.0[0].1, "Old");
 
-        // 评分相同的新文件只有元数据没有歌词时，继续尝试较旧的候选。
+        // 两个候选同分时，只有元数据没有歌词的新文件不能挡住较旧的候选。
         write_lyric_at(&folder, 607, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song (Clean)]\n[ar:A]\n\"/></QrcInfos>", newer);
+        index.clear();
         let sheet = find(&folder, &index, "A", "Song", 100.).unwrap();
         assert_eq!(sheet.0[0].1, "Old");
         std::fs::remove_dir_all(root).unwrap();
