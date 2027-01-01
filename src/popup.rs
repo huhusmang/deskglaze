@@ -406,6 +406,8 @@ fn clip_control_hits(hits: &mut [(R, Act)], top: f32, bottom: f32) {
 pub enum Grip { Main(f32), Mixer(f32) }
 
 pub struct Popup {
+    /// 只挂在图层菜单根窗口上，选中子菜单动作、替换或销毁整棵菜单时自动停止。
+    pub(crate) layer_watch: Option<Box<crate::quiet::MenuWatch>>,
     row_heights: std::cell::RefCell<Vec<f32>>,
     pub note_rects: std::cell::RefCell<Vec<(u32, R)>>,
     pub departures: Vec<crate::center::NoteExit>,
@@ -571,7 +573,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], switcher_text: Default::default(), preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { layer_watch: None, row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], switcher_text: Default::default(), preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -984,7 +986,32 @@ impl App {
         self.home(|a| matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) || a.rest.iter().any(|v| matches!(v.pop, Some(Popup { kind: Kind::Preview(_), .. }))))
     }
 
-    pub fn open(&mut self, kind: Kind, at: At) {
+    pub fn open(&mut self, kind: Kind, at: At) { self.open_with_layer(kind, at, None); }
+
+    pub(crate) fn toggle_layer_menu(&mut self, items: Vec<Mi>, at: At, source: isize) {
+        if self.pop.as_ref().is_some_and(|p| p.at == at && p.layer_watch.as_ref().is_some_and(|w| w.source == source)) {
+            self.close_pop();
+            return;
+        }
+        // 图层明确报告了新的右键操作，不能让其他菜单的失焦防抖挡住它。
+        self.closed_at = None;
+        self.open_with_layer(Kind::Menu(items), at, Some(source));
+    }
+
+    pub(crate) fn layer_menu_input(&mut self) {
+        use crate::quiet::MenuEvent;
+        while let Some(p) = &self.pop {
+            match p.layer_watch.as_ref().and_then(|w| w.next()) {
+                Some(MenuEvent::Click(h)) if p.has_hwnd(h) => continue,
+                // 点击目标由系统正常激活，不把焦点交回打开菜单前的窗口。
+                Some(MenuEvent::Click(_)) => return self.close_pop_ex(false),
+                Some(MenuEvent::Escape) => self.pop_key(VK_ESCAPE.0),
+                None => return,
+            }
+        }
+    }
+
+    fn open_with_layer(&mut self, kind: Kind, at: At, source: Option<isize>) {
         if self.cfg.float_islands { self.bar.dirty = true; }
         self.pop_from.clear();
         self.pop_fx();
@@ -1088,6 +1115,7 @@ impl App {
                 p.mixer = Some(crate::mixer::Mixer::open(self.ctl));
             }
             p.quiet = quiet;
+            p.layer_watch = source.map(|owner| Box::new(crate::quiet::MenuWatch::new(self.ctl, h, owner)));
             p.from = if switcher && self.switcher.prev_fg != 0 { self.switcher.prev_fg } else { from };
             if switcher { p.fade.snap(); }
             p

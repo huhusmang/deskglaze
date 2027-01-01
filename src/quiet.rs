@@ -1,6 +1,7 @@
 //! 不抢焦点的面板（控制中心、日历、通知中心、系统监视）：打开时正在用的应用仍是活动窗口，
 //! 系统就不会去改它的标题栏和阴影——抢焦点的话，那圈阴影会在面板一开一关时跟着变淡、变深。
 //! 代价是收不到「失去焦点」和键盘，所以面板开着的这一会儿自己看着：点到别处、按了 Esc 就通知界面线程关面板。
+//! 桌面插件的右键菜单也可能拿不到前台。它保留原有的焦点和键盘处理，另用随菜单释放的监听兜底。
 //! 钩子放在单独的线程：界面忙的时候也不会拖慢整个系统的鼠标键盘；面板一关就撤掉。
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, mpsc, atomic::{AtomicIsize, AtomicU64, Ordering::SeqCst}};
@@ -33,6 +34,8 @@ impl Listener {
 pub(crate) fn take_away() -> bool { LISTENER.take() }
 thread_local! {
     static ACTIVE: std::cell::Cell<Option<Session>> = const { std::cell::Cell::new(None) };
+    // 仅在图层菜单自己的钩子线程上设置，和不抢焦点面板的订阅互不覆盖。
+    static MENU: std::cell::OnceCell<MenuInput> = const { std::cell::OnceCell::new() };
 }
 static UI: AtomicIsize = AtomicIsize::new(0);
 /// 正常取得焦点的全屏上方面板。只在焦点临时回到游戏时替它收 Esc。
@@ -59,13 +62,66 @@ fn outside(pid: u32, ex: u32, panel: isize, hit: isize) -> bool {
     (panel == 0 || hit != panel) && (pid != std::process::id() || ex & WS_EX_NOACTIVATE.0 == 0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuEvent { Click(isize), Escape }
+
+#[derive(Clone)]
+pub(crate) struct MenuInput {
+    ui: isize,
+    root: isize,
+    source: isize,
+    tx: mpsc::Sender<MenuEvent>,
+}
+
+impl MenuInput {
+    fn post(&self, e: MenuEvent) -> bool {
+        self.tx.send(e).is_ok() && unsafe {
+            PostMessageW(Some(HWND(self.ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_LAYER_MENU), LPARAM(0)).is_ok()
+        }
+    }
+    pub fn click(&self, h: isize, right: bool) {
+        // 右键再次点到同一图层，由松开时的 Notice::Menu 决定收起或换位置。
+        if h != self.root && !(right && h == self.source) { self.post(MenuEvent::Click(h)); }
+    }
+    pub fn escape(&self, foreground: isize) -> bool {
+        // 已经在前台时让窗口自己处理按键，避免一次 Esc 关掉两层。
+        foreground != self.root && self.post(MenuEvent::Escape)
+    }
+}
+
+/// 每次打开独占一个队列，旧菜单销毁时连同待处理输入一起丢弃。窗口消息只负责唤醒。
+pub(crate) struct MenuWatch {
+    pub source: isize,
+    events: mpsc::Receiver<MenuEvent>,
+    _session: Option<Session>,
+    #[cfg(feature = "shot")]
+    pub input: MenuInput,
+}
+impl MenuWatch {
+    pub fn new(ui: HWND, root: HWND, source: isize) -> Self {
+        let (tx, events) = mpsc::channel();
+        let input = MenuInput { ui: ui.0 as isize, root: root.0 as isize, source, tx };
+        let session = prepare_for(Some(input.clone())).and_then(|p| {
+            p.ready.recv().ok()?;
+            Some(p.session)
+        });
+        Self { source, events, _session: session, #[cfg(feature = "shot")] input }
+    }
+    pub fn next(&self) -> Option<MenuEvent> { self.events.try_recv().ok() }
+}
+
 unsafe extern "system" fn mouse(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if n == HC_ACTION as i32 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) && LISTENER.id() == GetCurrentThreadId() {
-        let h = GetAncestor(WindowFromPoint((*(lp.0 as *const MSLLHOOKSTRUCT)).pt), GA_ROOT);
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        let panel = PANEL.load(SeqCst);
-        if outside(pid, GetWindowLongW(h, GWL_EXSTYLE) as u32, panel, h.0 as isize) { away(); }
+    if n == HC_ACTION as i32 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        MENU.with(|slot| {
+            let menu = slot.get();
+            if menu.is_none() && LISTENER.id() != GetCurrentThreadId() { return; }
+            let h = GetAncestor(WindowFromPoint((*(lp.0 as *const MSLLHOOKSTRUCT)).pt), GA_ROOT);
+            if let Some(m) = menu { return m.click(h.0 as isize, wp.0 as u32 == WM_RBUTTONDOWN); }
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let panel = PANEL.load(SeqCst);
+            if outside(pid, GetWindowLongW(h, GWL_EXSTYLE) as u32, panel, h.0 as isize) { away(); }
+        });
     }
     CallNextHookEx(None, n, wp, lp)
 }
@@ -73,8 +129,12 @@ unsafe extern "system" fn mouse(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 unsafe extern "system" fn key(n: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // Esc 归面板，不再交给下面的应用
     if n == HC_ACTION as i32 && wp.0 as u32 == WM_KEYDOWN && (*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode == VK_ESCAPE.0 as u32 {
-        let panel = PANEL.load(SeqCst);
-        if (panel == 0 || GetForegroundWindow().0 as isize != panel) && away() { return LRESULT(1); }
+        let handled = MENU.with(|slot| {
+            if let Some(m) = slot.get() { return m.escape(GetForegroundWindow().0 as isize); }
+            let panel = PANEL.load(SeqCst);
+            (panel == 0 || GetForegroundWindow().0 as isize != panel) && away()
+        });
+        if handled { return LRESULT(1); }
     }
     CallNextHookEx(None, n, wp, lp)
 }
@@ -114,7 +174,9 @@ impl Prepared {
 }
 
 /// 钩子安装和面板建窗并行。预备期间也处理消息，避免界面忙时阻塞系统输入。
-pub(crate) fn prepare() -> Option<Prepared> {
+pub(crate) fn prepare() -> Option<Prepared> { prepare_for(None) }
+
+fn prepare_for(menu: Option<MenuInput>) -> Option<Prepared> {
     // 自检时不装钩子：人在旁边点一下鼠标就会把正在测的面板关掉
     if cfg!(feature = "shot") && std::env::var_os("DESKGLAZE_QUIET").is_none() { return None; }
     let session = Session::new().map_err(|e| crate::config::log(&format!("面板无法建立取消事件: {e}"))).ok()?;
@@ -124,6 +186,7 @@ pub(crate) fn prepare() -> Option<Prepared> {
         let event = HANDLE(stop.as_raw_handle());
         if WaitForSingleObject(event, 0) != WAIT_TIMEOUT { return; }
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        if let Some(m) = menu { MENU.with(|slot| { let _ = slot.set(m); }); }
         let hooks = [SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0), SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), None, 0)];
         if let Some(e) = hooks.iter().find_map(|h| h.as_ref().err()) { crate::config::log(&format!("面板无法留意别处的点击: {e}")); }
         if hooks.iter().all(|h| h.is_err()) { return; }
@@ -152,6 +215,32 @@ pub fn watch(on: bool, ui: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_keeps_its_own_clicks_and_leaves_foreground_escape_to_the_window() {
+        let (tx, rx) = mpsc::channel();
+        let input = MenuInput { ui: 0, root: 10, source: 20, tx };
+        input.click(10, false);
+        input.click(10, true);
+        input.click(20, true);
+        assert!(!input.escape(10));
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn dropping_menu_stops_its_hook_and_cannot_eat_another_escape() {
+        let session = Session::new().unwrap();
+        let stop = session.stop.clone();
+        let (tx, events) = mpsc::channel();
+        let input = MenuInput { ui: 0, root: 10, source: 20, tx };
+        let watch = MenuWatch {
+            source: 20, events, _session: Some(session),
+            #[cfg(feature = "shot")] input: input.clone(),
+        };
+        // 钩子可能还在回调。销毁菜单后，连同未读的点击一起失效。
+        input.tx.send(MenuEvent::Click(30)).unwrap();
+        drop(watch);
+        assert_eq!(unsafe { WaitForSingleObject(HANDLE(stop.as_raw_handle()), 0) }, WAIT_OBJECT_0);
+        assert!(!input.escape(20));
+    }
     #[test]
     fn late_close_cannot_dismiss_a_reopened_panel() {
         let w = Listener(AtomicU64::new(0));
