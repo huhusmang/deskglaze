@@ -3252,6 +3252,7 @@ impl App {
                 else if self.is_pop(h) && (self.grip_drop() || self.apps_drag_cancel(false)) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
+                else if self.is_isle(h) { self.island_cancel_seek(); }
             }
             Ev::ShellDrop(h, targets, x, y) => if h == self.dock.surf.hwnd.0 as isize {
                 self.dock_shell_drop(targets, x, y);

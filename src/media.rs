@@ -276,6 +276,17 @@ pub fn fake(playing: bool) {
     tell();
 }
 
+/// 位置固定的模拟视频，便于核对悬浮、拖动和不支持跳转时的反馈。
+#[cfg(feature = "shot")]
+pub fn fake_video(seek: bool) {
+    FAKE.store(true, Relaxed);
+    *NOW.lock().unwrap() = Some(Now {
+        title: "海岸线上的日落".into(), app: "ExamplePlayer.exe".into(),
+        playing: true, pos: 1482., dur: 1852., video: true, seek, ..Default::default()
+    });
+    tell();
+}
+
 /// 隔离自检只用指定的播放器样本，不控制真实播放器。
 #[cfg(feature = "shot")]
 pub fn word_fixture(app: &str) {

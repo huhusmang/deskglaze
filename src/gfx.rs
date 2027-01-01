@@ -764,6 +764,14 @@ impl Gfx {
         &self.brush
     }
 
+    /// 在当前裁剪区内替换底色及其透明度，避免反复叠加半透明背景。
+    pub fn clear_rect(&self, r: R, c: C) {
+        if self.dry.get() || r.w <= 0. || r.h <= 0. || self.out(r, 0.) { return; }
+        self.clip(Some(r));
+        unsafe { self.rt.Clear(Some(&c)); }
+        self.clip(None);
+    }
+
     pub fn fill(&self, r: R, rad: f32, c: C) {
         if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
         unsafe {

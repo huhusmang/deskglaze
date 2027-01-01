@@ -270,27 +270,104 @@ impl Isle {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SeekHover {
+    pub track: R,
+    at: f32,
+    left: Option<Instant>,
+}
+
+impl SeekHover {
+    pub fn active(self) -> bool { self.left.is_none() }
+
+    fn alpha(self) -> f32 {
+        self.left.map_or(1., |t| {
+            let elapsed = t.elapsed().as_secs_f32() * glide::speed();
+            1. - crate::motion::ease(elapsed / glide::QUICK)
+        })
+    }
+
+    pub fn update(track: R, at: Option<f32>, old: Option<Self>, still: bool) -> Option<Self> {
+        if let Some(at) = at { return Some(Self { track, at, left: None }); }
+        let mut h = old?;
+        if still { return None; }
+        h.left.get_or_insert_with(Instant::now);
+        (h.alpha() > 0.).then_some(h)
+    }
+}
+
+fn seek_clock(seconds: f64) -> String {
+    let n = seconds as u64;
+    if n >= 3600 { format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60) }
+    else { format!("{:02}:{:02}", n / 60, n % 60) }
+}
+
+pub(super) struct SeekTip { x: f32, y: f32, seconds: f64, alpha: f32 }
+
+impl SeekTip {
+    pub fn rect(&self, g: &Gfx, bounds: R) -> Option<R> {
+        let w = g.width(time_sample(self.seconds as f32), 10.5, true).ceil() + 14.;
+        // 在播放按钮和进度条之间留出白色滑块的空间。
+        let space = bounds.w - w - 16.;
+        if space < 0. || self.y - 23. < bounds.y || self.y > bounds.y + bounds.h { return None; }
+        let left = bounds.x + 8.;
+        let x = (self.x - w / 2.).clamp(left, left + space);
+        Some(R::new(x, self.y - 23., w, 16.))
+    }
+
+    pub fn paint(self, g: &Gfx, q: R, opacity: f32) {
+        let a = self.alpha * opacity;
+        g.fill(q, 5., rgba(0x303034, 0.96 * a));
+        g.stroke(q, 5., rgba(0xFFFFFF, 0.13 * a), 0.8);
+        g.text(&seek_clock(self.seconds), q, 10.5, true, Al::C, rgba(0xFFFFFF, a));
+    }
+}
+
+struct SeekStyle { offset: f32, height: f32, radius: f32, bg: C, fg: C, filled: f32 }
+
 // 两层矩形画出的进度条沿用插件的颜色、粗细与圆角。其他画法使用宿主的默认预览。
-fn seek_style(body: &[canvas::Op], [x, y, w, h]: [f32; 4]) -> Option<(f32, f32, f32, C, C)> {
+fn seek_style(body: &[canvas::Op], [x, y, w, h]: [f32; 4]) -> Option<SeekStyle> {
     use canvas::{Ink, Op::Rect};
     body.windows(2).rev().find_map(|pair| {
         let [Rect([left, top, width, height, radius], Ink::Rgba(bg)), Rect([fx, fy, fw, fh, _], Ink::Rgb(fg))] = pair else { return None };
         if *left != x || *width != w || *top < y || top + height > y + h || *height <= 0.
             || fx != left || fy != top || fh != height || *fw < 0. || *fw > w { return None; }
-        Some((top - y, *height, *radius, rgba(bg >> 8, (bg & 255) as f32 / 255.), rgba(*fg, 1.)))
+        Some(SeekStyle {
+            offset: top - y, height: *height, radius: *radius, filled: *fw,
+            bg: rgba(bg >> 8, (bg & 255) as f32 / 255.), fg: rgba(*fg, 1.),
+        })
     })
 }
 
-pub(super) fn draw_seek(g: &Gfx, body: &[canvas::Op], rect: [f32; 4], q: R, fraction: f32, base: C, accent: C) {
-    let (offset, height, radius, bg, fg) = seek_style(body, rect)
-        .unwrap_or(((q.h / 2.).round() - 2., 4., 2., rgba(0xFFFFFF, 0.20), accent));
-    let track = R::new(q.x, q.y + offset, q.w, height);
-    // 底图可能已缓存，先擦掉整条旧进度，往回拖也能立即缩短。
-    g.fill(track.inset(-1.), 0., C { a: 1., ..base });
-    let radius = radius.clamp(0., height / 2.);
-    g.fill(track, radius, bg);
-    let w = q.w * fraction;
-    g.fill(R { w, ..track }, radius.min(w / 2.), fg);
+pub(super) fn draw_seek(g: &Gfx, body: &[canvas::Op], rect: [f32; 4], q: R,
+    preview: Option<f32>, hover: Option<SeekHover>, base: C, accent: C) -> Option<SeekTip> {
+    let (duration, position) = media::get(|n| (n.dur, n.position())).filter(|(d, _)| *d > 0. && d.is_finite())?;
+    let style = seek_style(body, rect);
+    let known = style.is_some();
+    let style = style.unwrap_or(SeekStyle {
+        offset: (q.h / 2.).round() - 2., height: 4., radius: 2.,
+        bg: rgba(0xFFFFFF, 0.20), fg: accent, filled: q.w * (position / duration) as f32,
+    });
+    // 悬浮时圆点对齐插件画出的进度，只有按下后才跟随鼠标。
+    let filled = preview.map_or(style.filled.min(q.w), |p| q.w * p);
+    let cy = q.y + style.offset + style.height / 2.;
+    let alpha = hover.map_or(0., SeekHover::alpha);
+    if preview.is_some() || known {
+        let h = style.height + alpha;
+        let track = R::new(q.x, cy - h / 2., q.w, h);
+        // 底图可能已缓存，先擦掉整条旧进度，往回拖也能立即缩短。
+        g.clear_rect(track.inset(-1.), base);
+        let radius = (style.radius + alpha / 2.).clamp(0., h / 2.);
+        g.fill(track, radius, style.bg);
+        g.fill(R { w: filled, ..track }, radius.min(filled / 2.), style.fg);
+    }
+    let hover = hover?;
+    let cx = q.x + filled;
+    let radius = if preview.is_some() { 6. } else { 5.5 };
+    g.circle(cx, cy + 1., radius + 1.5, rgba(0, 0.15 * alpha));
+    g.circle(cx, cy + 0.5, radius + 0.6, rgba(0, 0.24 * alpha));
+    g.circle(cx, cy, radius, rgba(0xFFFFFF, alpha));
+    Some(SeekTip { x: q.x + q.w * hover.at, y: cy, seconds: duration * hover.at as f64, alpha })
 }
 
 #[cfg(test)]
@@ -320,11 +397,37 @@ mod tests {
     }
 
     #[test]
+    fn seek_clock_matches_the_player_at_minute_and_hour_boundaries() {
+        for (seconds, expected) in [
+            (0., "00:00"), (59.99, "00:59"), (60., "01:00"), (1482., "24:42"),
+            (3599.9, "59:59"), (3600., "1:00:00"), (360061., "100:01:01"),
+        ] {
+            assert_eq!(seek_clock(seconds), expected);
+        }
+    }
+
+    #[test]
+    fn seek_hover_releases_the_cursor_before_fading_and_can_resume() {
+        let track = R::new(78., 100., 284., 25.);
+        let hot = SeekHover::update(track, Some(0.3), None, false).unwrap();
+        assert!(hot.active());
+        assert!(SeekHover::update(track, None, Some(hot), true).is_none());
+        let mut fading = SeekHover::update(track, None, Some(hot), false).unwrap();
+        assert!(!fading.active());
+        assert_eq!(fading.at, 0.3);
+        let next = SeekHover::update(track, Some(0.8), Some(fading), false).unwrap();
+        assert!(next.active());
+        assert_eq!((next.at, next.alpha()), (0.8, 1.));
+        fading.left = Some(Instant::now() - std::time::Duration::from_secs(1));
+        assert!(SeekHover::update(track, None, Some(fading), false).is_none());
+    }
+
+    #[test]
     fn seek_preview_preserves_the_providers_track_only_inside_the_binding() {
         let ops = canvas::parse("rect 78 111 284 4 2 #FFFFFF32; rect 78 111 230 4 2 #75EAD3");
-        let (top, height, radius, _, fg) = seek_style(&ops, [78., 100., 284., 25.]).unwrap();
-        assert_eq!((top, height, radius), (11., 4., 2.));
-        assert_eq!(fg, rgba(0x75EAD3, 1.));
+        let style = seek_style(&ops, [78., 100., 284., 25.]).unwrap();
+        assert_eq!((style.offset, style.height, style.radius, style.filled), (11., 4., 2., 230.));
+        assert_eq!(style.fg, rgba(0x75EAD3, 1.));
         assert!(seek_style(&ops, [78., 60., 284., 25.]).is_none());
         assert!(seek_style(&ops[..1], [78., 100., 284., 25.]).is_none());
     }
