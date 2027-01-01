@@ -97,6 +97,7 @@ impl Fade {
             && matches!(kind, Kind::Clock | Kind::Notes | Kind::Control | Kind::Panel(_) | Kind::Monitor | Kind::Tray | Kind::Wifi);
         let vertical = match at {
             At::Above(..) => 1.,
+            At::Center => 0.,
             At::Point(_, y) if y > rect.y + rect.h / 2. => 1.,
             At::Below(_) | At::BelowRight(_) | At::Mid(_) if low => 1.,
             _ => -1.,
@@ -429,5 +430,20 @@ mod tests {
         assert!(!same_thumb_props(&base, &crop));
         let faded = DWM_THUMBNAIL_PROPERTIES { opacity: 128, ..base };
         assert!(!same_thumb_props(&base, &faded));
+    }
+
+    #[test]
+    fn centered_apps_fade_stays_symmetric() {
+        set(1.);
+        let mut f = Fade::new();
+        let surf = Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap();
+        let rect = crate::gfx::R::new(640.0, 260.0, 680.0, 600.0);
+        let cfg = crate::config::Opts::default();
+        f.style(&Kind::Apps, At::Center, rect, &cfg, false, &surf);
+        assert_eq!(f.from, (0., 0.));
+        if let Some(tr) = f.native {
+            assert!((tr.x - rect.w * 0.5 * tr.shrink).abs() < 1e-3);
+            assert!((tr.y - rect.h * 0.5 * tr.shrink).abs() < 1e-3);
+        }
     }
 }

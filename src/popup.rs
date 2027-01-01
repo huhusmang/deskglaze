@@ -169,6 +169,32 @@ pub(crate) fn menu_hit(r: R, bottom: f32) -> Option<R> {
     (h > 0.0).then_some(R { y, h, ..r })
 }
 
+/// 应用面板按固定位置或聚焦模式显示时，将进场缩放原点对齐实际落点（如居中时左右上下对称缩放）
+fn apps_fade_at(at: At, apps_pos: u8, spot: bool, rect: R) -> At {
+    if let Some(idx) = apps_pos.checked_sub(1).filter(|&i| i < 9) {
+        let ax = match idx % 3 { 0 => rect.x, 1 => rect.x + rect.w * 0.5, _ => rect.x + rect.w };
+        return match idx / 3 {
+            0 => At::Under(ax, 0.0),
+            1 => match idx % 3 {
+                0 => At::Beside(rect.y + rect.h * 0.5, 0.0, false),
+                1 => At::Center,
+                _ => At::Beside(rect.y + rect.h * 0.5, 0.0, true),
+            },
+            _ => At::Above(ax, 0.0),
+        };
+    }
+    if spot { At::Spot } else { at }
+}
+
+/// 应用面板内二次确认子菜单锚点：右对齐触发按钮，优先贴在按钮正上方，空间不足时落在下方
+fn confirm_sub_anchor(btn: R, menu: (f32, f32), screen: (f32, f32)) -> At {
+    let gap = 4.0;
+    let x = (btn.x + btn.w - menu.0).clamp(M, (screen.0 - menu.0 - M).max(M));
+    let above = btn.y - menu.1 - gap;
+    let y = if above >= M { above } else { (btn.y + btn.h + gap).min((screen.1 - menu.1 - M).max(M)) };
+    At::Point(x, y)
+}
+
 /// 计算级联二级菜单在屏幕逻辑坐标中的左上角（含阴影边距 M）：优先展开在右侧，空间不足自动翻到左侧，底边不越屏
 pub fn cascade_pos(pl: f32, pr: f32, py: f32, w: f32, h: f32, sw: f32, sh: f32) -> (f32, f32) {
     let gap = 4.0;
@@ -1169,7 +1195,7 @@ impl App {
         let Some(p) = self.pop.take() else { return };
         if self.bar.plugin_drag.as_ref().is_some_and(|d| d.cap == p.surf.hwnd) { self.cancel_plugin_drag(); }
         if self.haul.as_ref().is_some_and(|d| d.owner == p.surf.hwnd.0 as isize) { self.haul_cancel(); }
-        self.hold_chrome(0);
+        if !self.in_sub_ctx || self.sub.is_none() { self.hold_chrome(0); }
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if matches!(p.kind, Kind::Switcher) { self.switcher_clear_state(); }
         if p.quiet { self.sync_quiet_watch(); }
@@ -1192,8 +1218,8 @@ impl App {
             self.fg
         };
         if restore_fg && front && to != 0 && !cfg!(feature = "shot") { unsafe { let _ = SetForegroundWindow(tasks::hw(to)); } }
-        // 正在处理右键菜单时 sub 里换进来的是面板，不能动
-        if !matches!(p.kind, Kind::Menu(_)) { self.sub = None; self.note_open.clear(); }
+        // 正在处理右键菜单时 sub 里换进来的是面板，不能动；其余顶层关闭一并清理子菜单（含菜单自带子菜单的情况）
+        if !self.in_sub_ctx { self.sub = None; self.note_open.clear(); }
         if matches!(p.kind, Kind::Switcher) {
             self.stash_switcher(p);
         } else {
@@ -1786,7 +1812,9 @@ impl App {
             (fh * s).round() as i32,
         );
         if !p.surf.shown.get() {
-            p.fade.style(&p.kind, p.at, R::new(x, y, fw, fh), &self.cfg.o, full, &p.surf);
+            let rect = R::new(x, y, fw, fh);
+            let fade_at = if matches!(p.kind, Kind::Apps) && !full { apps_fade_at(p.at, apps_pos, spot, rect) } else { p.at };
+            p.fade.style(&p.kind, fade_at, rect, &self.cfg.o, full, &p.surf);
             crate::fade::resume(&p.kind, (dst_x, dst_y, dst_w, dst_h), &mut p.fade);
             p.fade.prime();
         }
@@ -3803,6 +3831,25 @@ impl App {
                     return;
                 }
                 let v = vec![head(t), mi(t!("menu.ok"), (**x).clone()), mi(t!("island.cancel"), Act::Keys(vec![]))];
+                if let Some(p) = self.pop.as_ref().filter(|p| matches!(p.kind, Kind::Apps)) {
+                    let r = p.hit()
+                        .filter(|&i| matches!(&p.hits[i].1, Act::Confirm(q, _) if q == t))
+                        .map(|i| p.hits[i].0)
+                        .or_else(|| p.hits.iter().find(|h| matches!(&h.1, Act::Confirm(q, _) if q == t)).map(|h| h.0))
+                        .unwrap_or_default();
+                    let indent = menu_indent(&v, self.cfg.bar_icon);
+                    let menu_w = v.iter().map(|i| self.g.width(&i.text, 13.0, false)).fold(150.0f32, f32::max).min(420.0) + 27.0 + indent;
+                    let menu_h = v.iter().map(Mi::height).sum::<f32>() + 10.0;
+                    let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
+                    let btn = R::new(
+                        (p.surf.x - self.screen.left) as f32 / self.scale + r.x,
+                        (p.surf.y - self.screen.top) as f32 / self.scale + r.y,
+                        r.w,
+                        r.h,
+                    );
+                    let at = confirm_sub_anchor(btn, (menu_w, menu_h), (sw, sh));
+                    return self.open_sub_at(v, at);
+                }
                 // 面板变成了确认框，资源监视就不用再采样
                 if let Some(p) = &mut self.pop { if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); p.mixer = None; } p.kind = Kind::Menu(v); p.sel = 0; }
                 return self.draw_pop();
@@ -3958,7 +4005,7 @@ impl App {
             Act::Lock => sys::lock(),
             Act::Sleep => sys::sleep(),
             Act::Hibernate => sys::hibernate(),
-            Act::Shut(x) => sys::shutdown(x),
+            Act::Shut(x) => { self.leave = self.sub.is_some(); sys::shutdown(x); }
             Act::Settings => self.open(Kind::Settings, At::Center),
             Act::Quit => unsafe { let _ = PostMessageW(Some(self.ctl), WM_CLOSE, WPARAM(0), LPARAM(0)); },
             Act::EmptyBin => {
@@ -4901,6 +4948,33 @@ mod tests {
         p.draft = None;
         p.drag = None;
         assert!(!p.editing_set("a", "text") && !p.editing_set("a", "n"));
+    }
+    #[test]
+    fn start_menu_confirm_anchor_and_center_fade() {
+        // 居中面板底栏右侧按钮触发确认菜单：贴在按钮正上方且右对齐，不跑到左下角
+        let screen = (1920.0, 1080.0);
+        let menu = (190.0, 104.0);
+        let center_btn = R::new(1210.0, 770.0, 32.0, 32.0);
+        assert_eq!(confirm_sub_anchor(center_btn, menu, screen), At::Point(1052.0, 662.0));
+        // 面板靠左/靠右时按阴影边距 M 钳位，不越界也不触发 At::Point 二次翻转
+        let left_btn = R::new(40.0, 770.0, 32.0, 32.0);
+        assert_eq!(confirm_sub_anchor(left_btn, menu, screen), At::Point(M, 662.0));
+        let right_btn = R::new(1910.0, 770.0, 32.0, 32.0);
+        assert_eq!(confirm_sub_anchor(right_btn, menu, screen), At::Point(screen.0 - menu.0 - M, 662.0));
+        // 按钮离顶边过近时自动翻到下方
+        let top_btn = R::new(1210.0, 20.0, 32.0, 32.0);
+        assert_eq!(confirm_sub_anchor(top_btn, menu, screen), At::Point(1052.0, 56.0));
+        // 居中固定位置（apps_pos = 5）优先于聚焦样式使用对称中心锚点，默认位置（0）保留原入口锚点
+        let rect = R::new(620.0, 240.0, 680.0, 600.0);
+        let orig = At::Above(80.0, 72.0);
+        assert_eq!(apps_fade_at(orig, 0, false, rect), orig);
+        assert_eq!(apps_fade_at(orig, 5, false, rect), At::Center);
+        assert_eq!(apps_fade_at(orig, 5, true, rect), At::Center);
+        assert_eq!(apps_fade_at(orig, 2, false, rect), At::Under(960.0, 0.0));
+        assert_eq!(apps_fade_at(orig, 8, false, rect), At::Above(960.0, 0.0));
+        assert_eq!(apps_fade_at(orig, 4, false, rect), At::Beside(540.0, 0.0, false));
+        assert_eq!(apps_fade_at(orig, 6, false, rect), At::Beside(540.0, 0.0, true));
+        assert_eq!(apps_fade_at(orig, 0, true, rect), At::Spot);
     }
     #[test]
     fn calendar() {

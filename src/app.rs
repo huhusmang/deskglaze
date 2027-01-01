@@ -864,6 +864,8 @@ pub struct App {
     pub menu_sub_hwnd: isize,
     /// 右键菜单里启动了别的东西，面板随之关闭
     pub leave: bool,
+    /// 当前是否处于 in_sub / in_sub_child 的临时交换上下文（此时 self.sub 暂存着宿主面板）
+    pub(crate) in_sub_ctx: bool,
     /// 这次点击只用来收起菜单，松开时不再触发
     eat: bool,
     /// 分组里的文件，以及算出它们时的分组
@@ -1310,7 +1312,7 @@ impl App {
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, placement: Default::default(), note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, at_corner: (0, 0),
             prefs_motion: None, tips_armed: Default::default(),
             plugins, hot: 0, clips_hotkey_enabled: false, win_v_conflict: false, win_v_hook_on: false, hot_bad: vec![], apps_as: None, apps_next: None, category_next: None, icons_due: false, status_due: false, prefs: None, prefs_on: 0, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
-            sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
+            sub: None, menu_sub_hwnd: 0, leave: false, in_sub_ctx: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], alt_tab_reg: false, switcher: Default::default(), switcher_cache: None,
             pending_wake: None,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, haul: None, offer: Default::default(), layers: vec![], layer_watch: Default::default(), start_at: Instant::now(),
         };
@@ -3966,8 +3968,11 @@ impl App {
     }
     /// 在右键菜单的上下文中执行，做法与 in_prefs 相同
     pub fn in_sub(&mut self, f: impl FnOnce(&mut Self)) {
+        let prev = self.in_sub_ctx;
+        self.in_sub_ctx = true;
         std::mem::swap(&mut self.pop, &mut self.sub);
         f(self);
+        self.in_sub_ctx = prev;
         // 在分组成员的右键菜单中打开启动设置时，新面板已替换分组和菜单。
         if matches!(self.pop.as_ref().map(|p| &p.kind), Some(Kind::LaunchSettings(_))) { return; }
         std::mem::swap(&mut self.pop, &mut self.sub);
@@ -3976,10 +3981,13 @@ impl App {
     /// 在面板右键菜单的任意层级联子菜单上下文中执行；子菜单动作触发收起时连同整条父链一并关闭
     pub fn in_sub_child(&mut self, h: isize, f: impl FnOnce(&mut Self)) {
         let Some((stack, target)) = Popup::take_descendant(&mut self.sub, h) else { return };
+        let prev = self.in_sub_ctx;
+        self.in_sub_ctx = true;
         let host = self.pop.take();
         self.pop = Some(target);
         self.sub = host;
         f(self);
+        self.in_sub_ctx = prev;
         let after_child = self.pop.take();
         let after_host = self.sub.take();
         self.pop = after_host;
