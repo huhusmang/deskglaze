@@ -8,8 +8,10 @@ use super::{
 use crate::qrc::norm;
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -84,14 +86,10 @@ fn lyrics_dir(appdata: &Path, local: Option<&Path>) -> Option<PathBuf> {
     Some(local?.join("Lilt").join("songs").join("lyrics"))
 }
 
-fn track_index(appdata: &Path) -> HashMap<i64, TrackMeta> {
-    let Some(data) = read_file(&appdata.join("cached-tracks.json"), MAX_INDEX) else {
-        return HashMap::new();
-    };
-    let Ok(file) = serde_json::from_slice::<CachedTracks>(&data) else {
-        return HashMap::new();
-    };
-    file.tracks
+fn track_index(path: &Path) -> Option<HashMap<i64, TrackMeta>> {
+    let data = read_file(path, MAX_INDEX)?;
+    let file = serde_json::from_slice::<CachedTracks>(&data).ok()?;
+    Some(file.tracks
         .into_iter()
         .filter_map(|entry| {
             let t = entry.track;
@@ -107,7 +105,7 @@ fn track_index(appdata: &Path) -> HashMap<i64, TrackMeta> {
                 TrackMeta { name: t.name, artist, duration: t.dt / 1000. },
             ))
         })
-        .collect()
+        .collect())
 }
 
 fn tag_value(text: &str, key: &str) -> String {
@@ -135,9 +133,9 @@ fn lyric_meta(file: &CachedFile) -> (String, String) {
             continue;
         }
         let text = if raw.contains("LyricContent=\"") {
-            crate::qrc::unxml(raw)
+            Cow::Owned(crate::qrc::unxml(raw))
         } else {
-            raw.clone()
+            Cow::Borrowed(raw.as_str())
         };
         if title.is_empty() {
             title = tag_value(&text, "ti");
@@ -149,7 +147,7 @@ fn lyric_meta(file: &CachedFile) -> (String, String) {
     (title, artist)
 }
 
-/// 0 是完全匹配或合作歌手集合相同，1 是包含/部分歌手匹配；越小越可信。
+/// 0 是完整姓名或合作歌手集合相同，1 是有共同的完整歌手名；越小越可信。
 fn artist_match(a: &str, b: &str) -> Option<u8> {
     let (full_a, full_b) = (norm(a), norm(b));
     if full_a.is_empty() || full_b.is_empty() {
@@ -169,10 +167,6 @@ fn artist_match(a: &str, b: &str) -> Option<u8> {
     if full_a == full_b || !left.is_empty() && left == right {
         return Some(0);
     }
-    let long_enough = full_a.chars().count() >= 2 && full_b.chars().count() >= 2;
-    if long_enough && (full_a.contains(&full_b) || full_b.contains(&full_a)) {
-        return Some(1);
-    }
     left.iter().any(|x| right.contains(x)).then_some(1)
 }
 
@@ -181,7 +175,9 @@ fn title_matches(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// 返回 (标题是否原样相等, 歌手是否精确匹配, 是否不知道时长, 时长差)。越小越像。
+/// 返回 (歌手是否精确匹配, 标题是否原样相等, 是否不知道时长, 时长差)。越小越像。
+type Score = (u8, u8, u8, f64);
+
 fn score(
     cand_title: &str,
     cand_artist: &str,
@@ -189,7 +185,7 @@ fn score(
     artist: &str,
     title: &str,
     dur: f64,
-) -> Option<(u8, u8, u8, f64)> {
+) -> Option<Score> {
     if !title_matches(cand_title, title) {
         return None;
     }
@@ -205,7 +201,7 @@ fn score(
         _ => f64::INFINITY,
     };
     let exact = cand_title.trim().to_lowercase() == title.trim().to_lowercase();
-    Some((u8::from(!exact), artist_exact, u8::from(diff.is_infinite()), diff))
+    Some((artist_exact, u8::from(!exact), u8::from(diff.is_infinite()), diff))
 }
 
 fn instrumental(text: &str) -> bool {
@@ -234,142 +230,215 @@ fn sheet_of(file: &CachedFile) -> Option<Sheet> {
     None
 }
 
-fn find(
-    folder: &Path,
-    index: &HashMap<i64, TrackMeta>,
-    artist: &str,
-    title: &str,
-    dur: f64,
-) -> Option<Sheet> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata, max: u64) -> Option<Self> {
+        if !meta.is_file() || meta.len() > max {
+            return None;
+        }
+        Some(Self { len: meta.len(), modified: meta.modified().ok()? })
+    }
+
+    fn read(path: &Path, max: u64) -> Option<Self> {
+        Self::from_metadata(&std::fs::metadata(path).ok()?, max)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LyricEntry {
+    path: PathBuf,
+    id: i64,
+    stamp: FileStamp,
+}
+
+/// 每次只枚举一次目录，筛选合法编号并保留文件大小和修改时间。
+fn scan(folder: &Path) -> Vec<LyricEntry> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(folder).ok()?.flatten().take(MAX_FILES) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return files };
+    for entry in entries.flatten().take(MAX_FILES) {
         let path = entry.path();
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
             continue;
         }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem.is_empty()
-            || stem.len() > 20
-            || !stem.bytes().all(|b| b.is_ascii_digit())
-        {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if stem.is_empty() || stem.len() > 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let Ok(id) = stem.parse::<i64>() else { continue };
         if id <= 0 {
             continue;
         }
-        let at = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((at, path, id));
+        let Ok(meta) = entry.metadata() else { continue };
+        let Some(stamp) = FileStamp::from_metadata(&meta, MAX_LYRIC) else { continue };
+        files.push(LyricEntry { path, id, stamp });
     }
-    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    files.sort_unstable_by(|a, b| {
+        b.stamp.modified.cmp(&a.stamp.modified).then_with(|| a.path.cmp(&b.path))
+    });
+    files
+}
 
-    let mut best: Option<((u8, u8, u8, f64), Sheet)> = None;
-    for (_, path, id) in files {
-        let Some(data) = read_file(&path, MAX_LYRIC) else {
-            continue;
-        };
-        let Ok(file) = serde_json::from_slice::<CachedFile>(&data) else {
-            continue;
-        };
-        let mut matched = None;
-        if let Some(meta) = index.get(&id) {
-            let identity = title_matches(&meta.name, title) && artist_match(&meta.artist, artist).is_some();
-            if identity && meta.duration > 0. && dur > 0. && (meta.duration - dur).abs() > 2.5 {
-                continue;
+/// 只保留歌词标签，不把歌词正文长期留在内存里。
+struct CachedTags {
+    stamp: FileStamp,
+    tags: Option<(String, String)>,
+}
+
+#[derive(Default)]
+struct TagCache {
+    entries: HashMap<PathBuf, CachedTags>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl TagCache {
+    fn read(&mut self, path: &Path) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        { self.reads += 1; }
+        read_file(path, MAX_LYRIC)
+    }
+
+    fn sheet(&mut self, path: &Path) -> Option<Sheet> {
+        let file = serde_json::from_slice(&self.read(path)?).ok()?;
+        sheet_of(&file)
+    }
+
+    fn tags(&mut self, entry: &LyricEntry) -> Option<&(String, String)> {
+        if !self.entries.get(&entry.path).is_some_and(|c| c.stamp == entry.stamp) {
+            // 读取失败可能是 Lilt 正在写入，留给后续重试。稳定的无效 JSON 则无需反复解析。
+            let data = self.read(&entry.path)?;
+            let tags = serde_json::from_slice::<CachedFile>(&data).ok().as_ref().map(lyric_meta);
+            if FileStamp::read(&entry.path, MAX_LYRIC) != Some(entry.stamp) {
+                return None;
             }
-            matched = score(
-                &meta.name,
-                &meta.artist,
-                Some(meta.duration),
-                artist,
-                title,
-                dur,
-            );
+            self.entries.insert(entry.path.clone(), CachedTags { stamp: entry.stamp, tags });
         }
-        let (qt, qa) = lyric_meta(&file);
-        if !qt.is_empty() || !qa.is_empty() {
-            if let Some(s) = score(&qt, &qa, None, artist, title, dur) {
-                if matched.is_none_or(|m| s < m) {
-                    matched = Some(s);
+        self.entries.get(&entry.path)?.tags.as_ref()
+    }
+
+    fn find(
+        &mut self,
+        files: &[LyricEntry],
+        index: &HashMap<i64, TrackMeta>,
+        artist: &str,
+        title: &str,
+        dur: f64,
+    ) -> Option<Sheet> {
+        let current: HashMap<_, _> = files.iter().map(|f| (&f.path, f.stamp)).collect();
+        self.entries.retain(|path, cached| current.get(path) == Some(&cached.stamp));
+
+        // 索引命中时按可信度和修改时间挑选可用歌词，无需读取其他歌词文件。
+        let mut candidates = files.iter().filter_map(|entry| {
+            let meta = index.get(&entry.id)?;
+            let s = score(&meta.name, &meta.artist, Some(meta.duration), artist, title, dur)?;
+            Some((s, entry))
+        }).collect::<Vec<_>>();
+        candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, entry) in candidates {
+            if let Some(sheet) = self.sheet(&entry.path) {
+                return Some(sheet);
+            }
+        }
+
+        // 索引缺失、过时或没有可用歌词时，再用歌词标签匹配。
+        let mut best: Option<(Score, Sheet)> = None;
+        for entry in files {
+            if let Some(meta) = index.get(&entry.id) {
+                // 同一歌名、歌手的时长冲突不能绕过索引，通过标签再次命中。
+                if title_matches(&meta.name, title) && artist_match(&meta.artist, artist).is_some()
+                    && meta.duration > 0. && dur > 0. && (meta.duration - dur).abs() > 2.5
+                {
+                    continue;
                 }
             }
-        }
-        if let Some(s) = matched {
-            let better = best.as_ref().is_none_or(|(b, _)| s < *b);
-            if better {
-                if let Some(sheet) = sheet_of(&file) {
+            let Some((qt, qa)) = self.tags(entry) else { continue };
+            let Some(s) = score(qt, qa, None, artist, title, dur) else { continue };
+            if best.as_ref().is_none_or(|(b, _)| s < *b) {
+                if let Some(sheet) = self.sheet(&entry.path) {
                     best = Some((s, sheet));
-                    if s.0 == 0 && s.1 == 0 && s.2 == 0 && s.3 == 0. {
-                        break;
-                    }
                 }
             }
         }
+        best.map(|(_, sheet)| sheet)
     }
-    best.map(|(_, sheet)| sheet)
 }
 
-fn file_time(meta: &std::fs::Metadata) -> (u64, u128) {
-    let at = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    (meta.len(), at)
+#[derive(Default)]
+struct IndexCache {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    tracks: HashMap<i64, TrackMeta>,
 }
 
-/// 记录每个文件和索引自身的大小与修改时间；任一文件变化都会改变状态。
-fn stamp(folder: &Path, index_path: &Path) -> Vec<(String, u64, u128)> {
-    let mut state = Vec::new();
-    if let Ok(meta) = std::fs::metadata(index_path) {
-        let (len, at) = file_time(&meta);
-        state.push(("cached-tracks.json".to_owned(), len, at));
-    }
-    if let Ok(entries) = std::fs::read_dir(folder) {
-        for entry in entries.flatten().take(MAX_FILES) {
-            let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_file() {
-                continue;
+impl IndexCache {
+    fn get(&mut self, path: &Path, stamp: Option<FileStamp>) -> &HashMap<i64, TrackMeta> {
+        if self.path != path || self.stamp != stamp {
+            self.path = path.to_owned();
+            self.stamp = None;
+            self.tracks.clear();
+            if let Some(stamp) = stamp {
+                if let Some(tracks) = track_index(path) {
+                    self.tracks = tracks;
+                    self.stamp = Some(stamp);
+                }
             }
-            let (len, at) = file_time(&meta);
-            state.push((entry.file_name().to_string_lossy().into_owned(), len, at));
         }
+        &self.tracks
     }
-    state.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    state
 }
+
+#[derive(Default)]
+struct LookupCache {
+    index: IndexCache,
+    tags: TagCache,
+}
+
+static CACHE: LazyLock<Mutex<LookupCache>> = LazyLock::new(|| Mutex::new(LookupCache::default()));
 
 /// 切歌后 Lilt 写入歌词缓存可能有延迟；在仍播放同一首歌时短暂重试。
 pub(super) fn lookup(artist: &str, title: &str, dur: f64) -> Option<Sheet> {
     let appdata = roaming()?.join("Lilt");
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let folder = lyrics_dir(&appdata, local.as_deref())?;
-    let index_path = appdata.join("cached-tracks.json");
+    lookup_in(&folder, &appdata.join("cached-tracks.json"), &CACHE, artist, title, dur, || {
+        get(|n| player_id(&n.app) == "lilt" && n.artist == artist && n.title == title).unwrap_or(false)
+    })
+}
+
+fn lookup_in(
+    folder: &Path,
+    index_path: &Path,
+    cache: &Mutex<LookupCache>,
+    artist: &str,
+    title: &str,
+    dur: f64,
+    mut still_playing: impl FnMut() -> bool,
+) -> Option<Sheet> {
     let mut seen = None;
     for attempt in 0..8 {
         if attempt != 0 {
             std::thread::sleep(Duration::from_millis(450));
-            if !get(|n| player_id(&n.app) == "lilt" && n.artist == artist && n.title == title)
-                .unwrap_or(false)
-            {
+            if !still_playing() {
                 return None;
             }
         }
-        let state = stamp(&folder, &index_path);
+        let files = scan(folder);
+        let index_stamp = FileStamp::read(index_path, MAX_INDEX);
+        let state = (index_stamp, files);
         if attempt != 0 && attempt != 7 && seen.as_ref() == Some(&state) {
             continue;
         }
-        seen = Some(state);
-        let index = track_index(&appdata);
-        if let Some(sheet) = find(&folder, &index, artist, title, dur) {
+        let mut cache = cache.lock().ok()?;
+        let LookupCache { index, tags } = &mut *cache;
+        if let Some(sheet) = tags.find(&state.1, index.get(index_path, index_stamp), artist, title, dur) {
             return Some(sheet);
         }
+        seen = Some(state);
     }
     None
 }
@@ -398,6 +467,10 @@ mod tests {
             .open(folder.join(format!("{id}.json")))
             .unwrap();
         file.set_times(std::fs::FileTimes::new().set_modified(at)).unwrap();
+    }
+
+    fn find(folder: &Path, index: &HashMap<i64, TrackMeta>, artist: &str, title: &str, dur: f64) -> Option<Sheet> {
+        TagCache::default().find(&scan(folder), index, artist, title, dur)
     }
 
     #[test]
@@ -501,22 +574,31 @@ mod tests {
     }
 
     #[test]
-    fn prefers_exact_artist_over_name_containment() {
+    fn rejects_similar_artist_names_and_prefers_exact_artist() {
         let root = temp("artist");
         let folder = root.join("lyrics");
         let now = SystemTime::now();
-        write_lyric_at(&folder, 707, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song]\n[ar:王菲菲]\n[0,500]Wrong(0,500)\"/></QrcInfos>", now - Duration::from_secs(1));
-        write_lyric_at(&folder, 708, "", "<QrcInfos><Lyric_1 LyricContent=\"[ti:Song]\n[ar:王菲]\n[0,500]Right(0,500)\"/></QrcInfos>", now - Duration::from_secs(10));
+        write_lyric_at(&folder, 707, "[ti:Demo]\n[ar:王菲菲]\n[00:01.00]Wrong", "", now - Duration::from_secs(1));
+        assert!(find(&folder, &HashMap::new(), "王菲", "Demo", 100.).is_none());
+
+        write_lyric_at(&folder, 708, "[ti:Demo (Clean)]\n[ar:王菲]\n[00:01.00]Right", "", now - Duration::from_secs(10));
         let mut index = HashMap::new();
-        index.insert(707, TrackMeta { name: "Song".into(), artist: "王菲菲".into(), duration: 100. });
-        index.insert(708, TrackMeta { name: "Song".into(), artist: "王菲".into(), duration: 100. });
-        let sheet = find(&folder, &index, "王菲", "Song", 100.).unwrap();
+        index.insert(707, TrackMeta { name: "Demo".into(), artist: "王菲菲".into(), duration: 100. });
+        index.insert(708, TrackMeta { name: "Demo (Clean)".into(), artist: "王菲".into(), duration: 100. });
+        let sheet = find(&folder, &index, "王菲", "Demo", 100.).unwrap();
         assert_eq!(sheet.0[0].1, "Right");
+
+        assert_eq!(artist_match("王菲, 李健", "李健／王菲"), Some(0));
+        assert_eq!(artist_match("王菲", "王菲、李健"), Some(1));
+        assert_eq!(artist_match("王菲菲、李健", "王菲"), None);
+        assert_eq!(artist_match("Taylor Swift", "taylor swift"), Some(0));
+        assert!(score("Demo (Clean)", "王菲", Some(100.), "王菲", "Demo", 100.)
+            < score("Demo", "王菲、李健", Some(100.), "王菲", "Demo", 100.));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn stamp_tracks_individual_file_and_index_changes() {
+    fn snapshot_tracks_individual_file_and_index_changes() {
         let root = temp("stamp");
         let folder = root.join("lyrics");
         let index = root.join("cached-tracks.json");
@@ -524,12 +606,79 @@ mod tests {
         write_lyric_at(&folder, 808, "", "one", future);
         write_lyric_at(&folder, 809, "", "two", future - Duration::from_secs(60));
         std::fs::write(&index, "{}").unwrap();
-        let first = stamp(&folder, &index);
-        write_lyric_at(&folder, 809, "", "changed", future - Duration::from_secs(30));
-        let second = stamp(&folder, &index);
+        let first = (FileStamp::read(&index, MAX_INDEX), scan(&folder));
+        write_lyric_at(&folder, 809, "", "two", future - Duration::from_secs(30));
+        let second = (FileStamp::read(&index, MAX_INDEX), scan(&folder));
         assert_ne!(first, second);
         std::fs::write(&index, "{\"tracks\":[]}").unwrap();
-        assert_ne!(second, stamp(&folder, &index));
+        assert_ne!(second, (FileStamp::read(&index, MAX_INDEX), scan(&folder)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_cache_prioritizes_index_and_reuses_tags_on_miss_and_retry() {
+        use std::time::Instant;
+        const COUNT: i64 = 2000;
+        let root = temp("large-cache");
+        let folder = root.join("lyrics");
+        let index_path = root.join("cached-tracks.json");
+        let lrc = format!("[ti:Other]\n[ar:A]\n[00:01.00]{}", "x".repeat(8192));
+        for id in 1..=COUNT {
+            write_lyric(&folder, id, &lrc, "");
+        }
+        let mut index = HashMap::new();
+        index.insert(COUNT, TrackMeta { name: "Song".into(), artist: "A".into(), duration: 100. });
+        let mut cache = TagCache::default();
+        let now = Instant::now();
+        assert!(cache.find(&scan(&folder), &index, "A", "Song", 100.).is_some());
+        eprintln!("索引命中：{:?}，读取 {} 个歌词文件", now.elapsed(), cache.reads);
+        assert_eq!(cache.reads, 1);
+
+        index.clear();
+        let now = Instant::now();
+        assert!(cache.find(&scan(&folder), &index, "A", "Miss", 100.).is_none());
+        eprintln!("冷缓存未命中：{:?}，读取 {} 个歌词文件", now.elapsed(), cache.reads - 1);
+        assert_eq!(cache.reads, COUNT as usize + 1);
+        let reads = cache.reads;
+        let now = Instant::now();
+        assert!(cache.find(&scan(&folder), &index, "A", "Another", 100.).is_none());
+        eprintln!("第二次切歌未命中：{:?}，读取 {} 个歌词文件", now.elapsed(), cache.reads - reads);
+        assert_eq!(cache.reads, reads);
+
+        // 在真实重试循环中模拟 Lilt 延迟覆盖一个已有文件，确认只重新读取变化的文件。
+        let cache = Mutex::new(LookupCache { tags: cache, ..Default::default() });
+        let mut retries = 0;
+        let sheet = lookup_in(&folder, &index_path, &cache, "A", "Delayed", 100., || {
+            retries += 1;
+            if retries == 1 {
+                write_lyric(&folder, COUNT, "[ti:Delayed]\n[ar:A]\n[00:01.00]Ready", "");
+            }
+            true
+        }).unwrap();
+        assert_eq!(sheet.0[0].1, "Ready");
+        assert_eq!(retries, 1);
+        assert_eq!(cache.lock().unwrap().tags.reads - reads, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retries_discover_late_index_and_new_lyrics() {
+        let root = temp("late-index");
+        let folder = root.join("lyrics");
+        let index_path = root.join("cached-tracks.json");
+        let cache = Mutex::new(LookupCache::default());
+        let mut retries = 0;
+        let sheet = lookup_in(&folder, &index_path, &cache, "A", "Song", 100., || {
+            retries += 1;
+            if retries == 1 {
+                write_lyric(&folder, 101, "[00:01.00]Line", "");
+            } else if retries == 2 {
+                std::fs::write(&index_path, r#"{"tracks":[{"track":{"id":101,"name":"Song","ar":[{"name":"A"}],"dt":100000}}]}"#).unwrap();
+            }
+            true
+        }).unwrap();
+        assert_eq!(sheet.0[0].1, "Line");
+        assert_eq!(retries, 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
