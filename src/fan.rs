@@ -21,6 +21,10 @@ const OPEN: f32 = 240.0;
 pub struct Leaf { name: String, /** 图标缓存键、来源、窗口 */ key: String, from: String, win: isize, act: Act, busy: bool }
 #[derive(Clone, Debug)]
 pub struct Fan { leaves: Vec<Leaf>, grid: bool, born: Option<Instant> }
+#[cfg(test)]
+impl Fan {
+    pub fn test_empty() -> Self { Self { leaves: vec![], grid: false, born: None } }
+}
 
 /// 每次悬停有自己的结果。移走、切到另一个目录或单击后，旧线程不能再打开面板。
 #[derive(Clone, Debug)]
@@ -71,6 +75,10 @@ impl Folder {
     }
     pub fn release(&mut self, hit: Option<&Act>) -> bool {
         matches!((self.pressed.take(), hit), (Some(from), Some(Act::Launch(to, _))) if from == *to)
+    }
+    #[cfg(test)]
+    pub fn test_empty(key: &str) -> Self {
+        Self { key: key.into(), rows: Arc::default(), ready: false, pressed: None }
     }
 }
 

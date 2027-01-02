@@ -986,6 +986,30 @@ impl App {
         self.home(|a| matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) || a.rest.iter().any(|v| matches!(v.pop, Some(Popup { kind: Kind::Preview(_), .. }))))
     }
 
+    /// 只保留从本屏 Dock 展开的预览、分组和菜单。顶栏与插件也会打开同类弹窗。
+    pub(crate) fn dock_holds_open(pop: Option<&Popup>) -> bool {
+        let Some(p) = pop else { return false };
+        matches!(p.at, At::Above(..) | At::Under(..) | At::Beside(..))
+            && matches!(p.kind, Kind::Folder(_) | Kind::Fan(_) | Kind::Preview(_) | Kind::Menu(_))
+    }
+
+    pub(crate) fn sync_dock_hold(&mut self) {
+        let held = Self::dock_holds_open(self.pop.as_ref()) || Self::dock_holds_open(self.sub.as_ref());
+        if self.dock.hold_pop == held { return; }
+        self.dock.hold_pop = held;
+        if held {
+            self.dock.stay = None;
+        } else if self.cfg.autohide && self.dock.mouse.is_none() {
+            if let Some(pt) = self.dock.cursor_on_dock() {
+                self.dock.mouse = Some(pt);
+                self.timer(T_LEAVE, 220);
+            } else {
+                self.dock_left();
+            }
+        }
+        self.dock.dirty = true;
+    }
+
     pub fn open(&mut self, kind: Kind, at: At) { self.open_with_layer(kind, at, None); }
 
     pub(crate) fn toggle_layer_menu(&mut self, items: Vec<Mi>, at: At, source: isize) {
@@ -1047,6 +1071,7 @@ impl App {
             if over { self.take_front(); }
             self.pop = None;
             self.sub = None;
+            self.sync_dock_hold();
             // 原地换面板不会经过 close_pop。同步刷新监听，保留其他活跃来源（如 Win+V 灵动岛）
             self.sync_quiet_watch();
         }
@@ -1123,6 +1148,7 @@ impl App {
         let h = p.surf.hwnd;
         if toast { self.toast = Some(p); self.draw_toast(); return; }
         self.pop = Some(p);
+        self.sync_dock_hold();
         self.hold_chrome(game);
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if switcher {
@@ -1198,6 +1224,7 @@ impl App {
         if self.bar.plugin_drag.as_ref().is_some_and(|d| d.cap == p.surf.hwnd) { self.cancel_plugin_drag(); }
         if self.haul.as_ref().is_some_and(|d| d.owner == p.surf.hwnd.0 as isize) { self.haul_cancel(); }
         self.hold_chrome(0);
+        self.sync_dock_hold();
         crate::media::want_preview(self.any_preview_open(), self.ctl);
         if matches!(p.kind, Kind::Switcher) { self.switcher_clear_state(); }
         if p.quiet { self.sync_quiet_watch(); }
@@ -4929,6 +4956,33 @@ mod tests {
         p.draft = None;
         p.drag = None;
         assert!(!p.editing_set("a", "text") && !p.editing_set("a", "n"));
+    }
+    #[test]
+    fn dock_hold_tracks_dock_anchored_hover_popups() {
+        let mk = |kind, at| Popup::new(kind, Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap(), at);
+        let folder = crate::fan::Folder::test_empty("folder:docs");
+        assert!(!App::dock_holds_open(None));
+        assert!(App::dock_holds_open(Some(&mk(Kind::Folder(folder), At::Above(200.0, 72.0)))));
+        assert!(App::dock_holds_open(Some(&mk(Kind::Fan(crate::fan::Fan::test_empty()), At::Above(200.0, 72.0)))));
+        assert!(!App::dock_holds_open(Some(&mk(Kind::Fan(crate::fan::Fan::test_empty()), At::Mid(200.0)))));
+        assert!(App::dock_holds_open(Some(&mk(Kind::Preview("app".into()), At::Above(200.0, 72.0)))));
+        assert!(App::dock_holds_open(Some(&mk(Kind::Preview("app".into()), At::Beside(200.0, 72.0, false)))));
+        assert!(!App::dock_holds_open(Some(&mk(Kind::Preview("app".into()), At::Below(200.0)))));
+        assert!(!App::dock_holds_open(Some(&mk(Kind::Preview("app".into()), At::Mid(200.0)))));
+        assert!(!App::dock_holds_open(Some(&mk(Kind::Apps, At::Above(200.0, 72.0)))));
+    }
+    #[test]
+    fn dock_menu_holds_only_its_own_edge() {
+        let surf = Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap();
+        let mut menu = Popup::new(Kind::Menu(vec![mi("选项", Act::None)]), surf, At::Point(100., 100.));
+        for at in [At::Above(200., 72.), At::Under(200., 72.), At::Beside(200., 72., false), At::Beside(200., 72., true)] {
+            menu.at = at;
+            assert!(App::dock_holds_open(Some(&menu)), "{at:?}");
+        }
+        for at in [At::Point(100., 100.), At::Side(10., 80., 20.), At::Below(200.), At::BelowRight(200.), At::Mid(200.)] {
+            menu.at = at;
+            assert!(!App::dock_holds_open(Some(&menu)), "{at:?}");
+        }
     }
     #[test]
     fn calendar() {

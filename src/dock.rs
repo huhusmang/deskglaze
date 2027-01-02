@@ -475,8 +475,10 @@ pub struct Dock {
     pub peek: bool,
     /// 全屏应用上主动唤出的面板关闭前，保留本屏顶栏和 Dock。
     pub panel_game: isize,
+    /// 依赖本屏 Dock 的悬停/展开浮层（如文件夹预览）打开期间，暂不自动隐藏。
+    pub hold_pop: bool,
     /// 自动隐藏：鼠标刚离开，等到这时再收起；中途回来就不收
-    stay: Option<Instant>,
+    pub(crate) stay: Option<Instant>,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
     pos: u8,
 }
@@ -529,7 +531,7 @@ impl Dock {
             #[cfg(feature = "shot")]
             sway_at: None,
             buffers: Default::default(),
-            drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, pos: 0,
+            drag: None, stay: None, carry: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, sweep: Default::default(), go: Default::default(), keys: vec![], flow: false, faces: vec![], gone: vec![], tip: None, spots: vec![], wheel: Instant::now(), last_click: None, number_cycle: None, blocked: false, over_win: false, duck: false, peek: false, panel_game: 0, hold_pop: false, pos: 0,
         })
     }
     // 内部坐标从桌面向屏幕边缘递增。顶部 Dock 按屏幕下沿对齐图标，
@@ -599,10 +601,21 @@ impl Dock {
     }
 
     fn hide_to(&self, c: &Opts) -> f32 {
-        if self.drag.is_some() { return 0.0; }
-        if c.autohide && self.duck { return 1.0; }
-        if self.mouse.is_some() || self.stay.is_some() || self.peek || self.panel_game != 0 { return 0.0; }
-        if c.autohide && (c.hide_when == 0 || self.blocked) { 1.0 } else { Self::rest_hide(c, self.icon) }
+        Self::hide_target(
+            c,
+            self.icon,
+            self.drag.is_some(),
+            self.duck,
+            self.mouse.is_some() || self.stay.is_some() || self.peek || (c.autohide && self.hold_pop) || self.panel_game != 0,
+            self.blocked,
+        )
+    }
+
+    fn hide_target(c: &Opts, icon: f32, drag: bool, duck: bool, kept: bool, blocked: bool) -> f32 {
+        if drag { return 0.0; }
+        if c.autohide && duck { return 1.0; }
+        if kept { return 0.0; }
+        if c.autohide && (c.hide_when == 0 || blocked) { 1.0 } else { Self::rest_hide(c, icon) }
     }
 
     pub fn step(&mut self, c: &Opts) {
@@ -2258,7 +2271,7 @@ impl App {
     pub fn dock_left(&mut self) {
         self.dock.mouse = None;
         self.dock.dirty = true;
-        if self.cfg.autohide && !self.dock.hidden() && self.cfg.hide_wait > 0.0 {
+        if self.cfg.autohide && !self.dock.hidden() && !self.dock.hold_pop && self.cfg.hide_wait > 0.0 {
             self.dock.stay = Some(Instant::now() + Duration::from_secs_f32(self.cfg.hide_wait));
             self.timer(T_STAY, STAY_MS);
         }
@@ -2268,7 +2281,7 @@ impl App {
         let mut wait = false;
         self.each(|a| {
             let over = live_cursor() && a.dock.cursor_over();
-            let next = stay_next(a.dock.stay, Instant::now(), a.dock.mouse.is_some() || !a.cfg.autohide, over, Duration::from_secs_f32(a.cfg.hide_wait));
+            let next = stay_next(a.dock.stay, Instant::now(), a.dock.mouse.is_some() || a.dock.hold_pop || !a.cfg.autohide, over, Duration::from_secs_f32(a.cfg.hide_wait));
             if next.is_none() && a.dock.stay.is_some() { a.dock.dirty = true; }
             a.dock.stay = next;
             wait |= next.is_some();
@@ -3068,6 +3081,11 @@ mod tests {
         // 停在 Dock 下方的空隙里：一直不收；回到图标上：交还给 mouse
         assert_eq!(stay_next(stay, ms(900), false, true, w), Some(ms(1300)));
         assert_eq!(stay_next(stay, ms(100), true, true, w), None);
+        // 悬停文件夹等依赖 Dock 的浮层打开期间，自动隐藏保持展开；关闭后恢复隐藏，开始菜单压住时仍让路
+        let auto = Opts { autohide: true, hide_when: 0, ..Default::default() };
+        assert_eq!(Dock::hide_target(&auto, 48.0, false, false, true, false), 0.0);
+        assert_eq!(Dock::hide_target(&auto, 48.0, false, false, false, false), 1.0);
+        assert_eq!(Dock::hide_target(&auto, 48.0, false, true, true, false), 1.0);
     }
     #[test]
     fn overlay_badge_skips_browser_profiles() {

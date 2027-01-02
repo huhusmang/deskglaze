@@ -3323,8 +3323,12 @@ impl App {
             return;
         }
         let over_item = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)).is_some_and(|i| !self.dock.items[i].wins.is_empty());
-        let over = self.pop.as_ref().is_some_and(|p| p.under_cursor()) || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
-        if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) && !over { self.close_pop(); }
+        let under_pop = self.pop.as_ref().is_some_and(|p| p.under_cursor());
+        let over = under_pop || over_item || matches!(self.bar.hover, Some(crate::bar::Hit::Task(_) | crate::bar::Hit::Win(_)));
+        if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) {
+            if !over { self.close_pop(); }
+            else if under_pop { self.timer(T_LEAVE, 220); }
+        }
     }
 
     fn relocate(&mut self) {
