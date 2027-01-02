@@ -1917,6 +1917,12 @@ impl App {
                 r.slide(t!("set.bar.reveal"), "bar_reveal_ms", |v| format!("{v:.0} ms"));
                 r.note(t!("set.bar.hide.note"));
                 r.switch(t!("set.bar.sliver"), t!("set.bar.sliver.sub"), self.cfg.bar_sliver, Act::Toggle("bar_sliver"));
+            } else {
+                r.switch(t!("set.dock.float"), t!("set.bar.float.sub"), self.cfg.bar_float, Act::Toggle("bar_float"));
+                if self.cfg.bar_float {
+                    r.slide(t!("set.bar.float.opacity"), "bar_float_opacity", pc);
+                    r.dropdown(t!("set.bar.float.full"), "bar_float_full", &["set.bar.full.hide", "set.bar.full.keep", "set.bar.full.pass"]);
+                }
             }
             r.head(t!("set.user"));
             r.switch(t!("set.user.show"), t!("set.user.sub"), self.cfg.zone_of(12) < 3, Act::Toggle("user"));

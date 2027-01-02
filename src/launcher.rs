@@ -1303,7 +1303,8 @@ impl App {
         }
         let area = R::new(s.x + lead, s.y, (s.w - lead - tail).max(20.0), s.h);
         if p.query.is_empty() {
-            let ph = if search_naming { t!("group.name") } else if self.view() == 6 && self.cfg.apps_files != 0 { t!("apps.search.files") } else { t!("apps.search") };
+            let ph = if search_naming { t!("group.name") } else if self.view() != 6 { t!("apps.search") }
+                else if self.cfg.apps_files != 0 { t!("apps.search.files") } else { t!("apps.search.spot") };
             g.text(ph, R { x: area.x + 3.0, ..area }, f, false, Al::L, g.fg2());
         }
         let cx = p.cursor.draw(g, &p.query, area, f, p.sel_all, true);
@@ -1998,15 +1999,18 @@ impl App {
         let mut y = top - p.scroll;
         g.clip(Some(R::new(M, top, w, bot - top)));
         let hint = self.plugins.seek.files_hint();
+        self.seek_answer(g, p, hits, geo, (M + 8.0, w - 16.0), &mut y, (top, bot));
         if ids.is_empty() && !self.seek_quiet() && hint.is_none() {
             let text = if self.cfg.apps_files != 0 { t!("apps.files.none") } else { t!("apps.none") };
             g.text(text, R::new(M, y, w, 40.0), 13.0, false, Al::C, g.fg2());
             y += 40.0;
         }
-        for (i, k) in ids.iter().enumerate() {
+        for k in ids {
             let r = R::new(M + 8.0, y, w - 16.0, 46.0);
             let a = &all[*k];
-            if !g.dry.get() { geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: i as f32 * 46.0, y_bot: (i + 1) as f32 * 46.0, act: Act::App(a.target.clone()) }); }
+            let i = geo.nav.len();
+            let yt = y + p.scroll - top;
+            if !g.dry.get() { geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + 46.0, act: Act::App(a.target.clone()) }); }
             let kb = p.sel == i + 1 || (p.sel == 0 && i == 0 && !query(p).is_empty());
             self.app_cell(g, hits, geo, a, r, true, 32.0, p.mouse.1 >= top && p.mouse.1 < bot && r.has(p.mouse.0, p.mouse.1), kb, false, (top, bot));
             g.text(tr(KINDS[self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize]), R::new(r.x, y, r.w - 16.0, 46.0), 11.5, false, Al::R, g.fg2());

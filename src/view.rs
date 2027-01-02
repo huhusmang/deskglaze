@@ -140,7 +140,7 @@ pub fn covers(r: RECT, s: RECT, zoomed: bool) -> bool { r == s || !zoomed && r.l
 
 /// 只开自动隐藏 Dock 的屏也没有占位，无边框窗口最大化后可能恰好铺满整屏。
 fn maximized_can_fill(c: &crate::config::Opts) -> bool {
-    c.bar_on() && c.bar_autohide || c.dock_on() && (c.dock_float && !c.autohide || !c.bar_on() && c.autohide)
+    c.bar_on() && (c.bar_autohide || c.floating_bar()) || c.dock_on() && (c.dock_float && !c.autohide || !c.bar_on() && c.autohide)
 }
 
 /// 开始菜单、搜索开着时系统不让别的程序切换前台窗口，点了 Dock 也出不来：先按 Esc 收起它。返回是否收起过
@@ -545,6 +545,7 @@ mod tests {
         let c = crate::config::Opts { dock: true, autohide: true, bar: true, no_bar: true, bar_autohide: false, ..Default::default() };
         assert!(maximized_can_fill(&c));
         assert!(!maximized_can_fill(&crate::config::Opts { no_bar: false, ..c }));
+        assert!(maximized_can_fill(&crate::config::Opts { no_bar: false, no_dock: true, bar_float: true, ..c }));
         assert!(!maximized_can_fill(&crate::config::Opts { no_dock: true, ..c }));
         assert!(!maximized_can_fill(&crate::config::Opts { autohide: false, dock_float: false, ..c }));
     }

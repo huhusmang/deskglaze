@@ -58,6 +58,13 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 - 图片历史仅保存在内存中，单张 PNG 上限为 24 MiB。超过此限的截图仍可独立显示临时预览。
 - 文本条目额外提供 `lines`（至多两行）和可选 `color`（十六进制色值），旧版提供者继续使用 `text` 渲染。
 
+### 搜索、分类与文件记录
+
+- 新版宿主在剪贴板页提供 `filter`（0 全部、1 文字、2 图片、3 文件、4 固定）、`hasQuery`、`editing` 和 `filesEnabled`。旧版没有 `filter` 时保留原有布局。`filter.0` 至 `filter.4` 切换分类，`find` 标记搜索框区域，`reset` 清除搜索词。宿主在框内绘制输入文字，搜索词只在本机内存中处理。收起或换页签会重置筛选。
+- 筛选后，`at` 和 `total` 描述匹配结果的分页。`copy.N`、`pin.N` 和 `remove.N` 仍使用条目的 `index`。`canClear` 为真时，可用 `askclear` 请求清除。`confirmClear` 为真时显示红色的 `confirmclear` 按钮。五秒内再次点击将清除当前筛选条件下各页的未固定记录。切换分类、输入或收到新记录会取消确认。
+- 仅在用户开启 `flash_hist=1` 和 `flash_hist_files=1`，且提供者获授 `clipboard` 与 `files` 权限时，宿主才记录复制的文件。文件历史默认关闭。每次最多 128 个路径，合计最多 65,536 个 UTF-16 单元，超限整组跳过。宿主仅在内存中保存路径，传给提供者的 `text` 是首个文件名，`files` 为文件数。点击 `copy.N` 将整组按文件复制，原始剪切标志不会重放。关闭记录后会清除此类历史。
+- 从 Win + V 快选进入搜索后，数字键用于输入，选择结果仅复制。回车结束输入并保留筛选，Esc 清空搜索词并结束输入。
+
 ### 剪贴板 `Win + V` 快捷视图
 
 - 展开剪贴板页且拥有 `clipboard` 权限时，`surface.data.winv` 表示当前是否通过 `Win + V` 打开，提供者可据此展示 `1–6` 数字快选角标。角标和缩略图按当页位置编号，操作绑定仍使用条目的 `index`。`id` 标识该条历史记录，显示文字相同的两条记录也可能有不同的 `id`。
@@ -85,6 +92,8 @@ AirPods 和 Beats 的分项读数来自近距离的 BLE 被动广播，精度为
 使用独立的 `APPDATA` 目录启用官方岛，设置 `idle=0`、`press=2`、`hist=1`、`avoid=0`。运行 `cargo build --features shot`，随后执行 `target\debug\deskglaze.exe --shot islepeek isleaudit`。在该目录的 `DeskGlaze` 下检查 `peek-island.bmp`、`panel-island.bmp` 和 `log.txt`。测试模拟鼠标位置，不移动系统指针。
 
 在独立配置中分别启用官方岛或环轨岛并设置 `note=1`、`note_time=manual`、`note_mode=stack` 和 `note_count=1`。执行 `target\debug\deskglaze.exe --shot islealerts`，检查日志中的 `islealerts ok` 和通知堆叠、通知页、耳机提示、音量页截图。此场景使用模拟消息和电量，真机仍需验证开盖、单耳使用、断连和重新连接。
+
+在独立配置中启用新版官方岛并设置 `hist=1` 和 `hist_files=1`。运行 `deskglaze.exe --shot wait:600 islefilters` 检查文件分类、中文搜索、清除确认、固定项和分页，七张截图使用合成记录，测试不会点击复制按钮。
 
 在独立配置中启用官方岛并设置 `hist=1` 和 `hist_img=1`。执行 `target\debug\deskglaze.exe --shot clips:imgwinv save:mixed`，检查 `mixed-island.bmp` 中六个角标与图文卡片的位置，以及 `mixed-isle-preview.bmp` 中第一张图的悬停预览。该场景使用合成记录并关闭自动粘贴。
 

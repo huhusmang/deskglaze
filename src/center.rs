@@ -98,7 +98,18 @@ fn holiday_badge(e: &crate::caldav::Event, source: &str) -> Option<&'static str>
 fn prev_month(y: i32, m: i32) -> (i32, i32) { if m == 1 { (y - 1, 12) } else { (y, m - 1) } }
 fn next_month(y: i32, m: i32) -> (i32, i32) { if m == 12 { (y + 1, 1) } else { (y, m + 1) } }
 fn prev_days(y: i32, m: i32) -> i32 { let (py, pm) = prev_month(y, m); days(py, pm) }
-fn local_datetime(ts: i64, offset: i64) -> (i32, i32) { let local = ts + offset; ((local.div_euclid(3600) % 24) as i32, (local.div_euclid(60) % 60) as i32) }
+fn event_time(e: &crate::caldav::Event, offset: impl Fn(i64) -> i64) -> String {
+    if e.all_day { return t!("cal.allday").to_string(); }
+    let hm = |t: i64| format!("{:02}:{:02}", t.rem_euclid(86400) / 3600, t.rem_euclid(3600) / 60);
+    let start = e.start + offset(e.start);
+    if !e.has_end || e.end <= e.start { return hm(start); }
+    // 跨夏令时的起止时刻可能有不同的 UTC 偏移。
+    let end = e.end + offset(e.end);
+    let days = end.div_euclid(86400) - start.div_euclid(86400);
+    let mut span = format!("{}–{}", hm(start), hm(end));
+    if days > 0 { span.push_str(&format!(" +{days}")); }
+    span
+}
 pub fn wrap_title(s: &str, max: usize) -> String { let mut it = s.chars(); let v: String = it.by_ref().take(max).collect(); if it.next().is_some() { format!("{v}…") } else { v } }
 
 /// 归组键：没有标识的老程序按名称归组
@@ -431,13 +442,15 @@ impl App {
                 hy += 25.0;
             }
             let show = fit;
-            for e in day_events.into_iter().take(show) {
-                let when = if e.all_day { t!("cal.allday").to_string() } else { let local = local_datetime(e.start, crate::caldav::offset_at(e.start)); format!("{:02}:{:02}", local.0, local.1) };
-                g.text(&when, R::new(x0, hy, 42.0, 24.0), 11.0, false, Al::L, g.fg2());
-                g.fill(R::new(x0 + 45.0, hy + 4.0, 3.0, 16.0), 1.5, g.accent);
-                let title_w = w - 36.0 - 88.0 - 55.0;
+            let rows: Vec<_> = day_events.into_iter().take(show).map(|e| (e, event_time(e, crate::caldav::offset_at))).collect();
+            let time_w = rows.iter().map(|(_, s)| g.width(s, 11., false).ceil() + 3.).fold(42., f32::max).min(108.);
+            for (e, when) in rows {
+                g.text(&when, R::new(x0, hy, time_w, 24.0), 11.0, false, Al::L, g.fg2());
+                g.fill(R::new(x0 + time_w + 3., hy + 4.0, 3.0, 16.0), 1.5, g.accent);
+                let title_x = time_w + 13.;
+                let title_w = w - 36.0 - title_x - if e.calendar.is_empty() { 0. } else { 88. };
                 let title = crate::center::wrap_title(&e.title, 24);
-                g.text(&title, R::new(x0 + 55.0, hy, title_w, 24.0), 12.0, true, Al::L, g.fg());
+                g.text(&title, R::new(x0 + title_x, hy, title_w, 24.0), 12.0, true, Al::L, g.fg());
                 if !e.calendar.is_empty() { g.text(&e.calendar, R::new(x0 + w - 36.0 - 86.0, hy, 86.0, 24.0), 10.5, false, Al::R, g.fg2()); }
                 hy += 27.0;
             }
@@ -482,7 +495,17 @@ mod tests {
         assert_eq!(exit_progress(0.321, 23), 1.0);
     }
     fn ev(start: i64, end: i64) -> crate::caldav::Event {
-        crate::caldav::Event { title: String::new(), calendar: String::new(), start, end, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }
+        crate::caldav::Event { title: String::new(), calendar: String::new(), start, end, all_day: false, has_end: true, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }
+    }
+    #[test]
+    fn timed_events_show_the_end_only_when_supplied() {
+        let mut e = ev(23 * 3600, 24 * 3600 + 1800);
+        assert_eq!(event_time(&e, |_| 0), "23:00–00:30 +1");
+        assert_eq!(event_time(&e, |t| if t == e.start { 3600 } else { 7200 }), "00:00–02:30");
+        e.has_end = false;
+        assert_eq!(event_time(&e, |_| 0), "23:00");
+        e.all_day = true;
+        assert_eq!(event_time(&e, |_| unreachable!()), t!("cal.allday"));
     }
     #[test]
     fn holiday_badges_only_use_explicit_all_day_events_from_the_selected_source() {

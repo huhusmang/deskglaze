@@ -33,6 +33,13 @@ fn fold(v: Vec<Item>) -> Vec<Item> {
 }
 // 自定义分隔线和应用共用固定顺序。自动分隔线没有 target，永远不会写入配置。
 const DIVIDER: &str = "#divider:";
+fn dock_context(mut menu: Vec<Mi>, divider: Option<&str>) -> Vec<Mi> {
+    if let Some(key) = divider {
+        menu.splice(..0, [mi(t!("menu.divider.remove"), Act::Unpin(key.to_owned())), sep()]);
+    }
+    menu
+}
+
 fn insert_divider(pins: &mut Vec<Pin>, after: &str, args: &str, cwd: &str) -> bool {
     let Some(i) = pins.iter().position(|p| p.target == after && p.args == args && p.cwd == cwd) else { return false };
     if pins[i].target.starts_with(DIVIDER) || pins.get(i + 1).is_some_and(|p| p.target.starts_with(DIVIDER)) { return false; }
@@ -1906,10 +1913,7 @@ impl App {
             if b == 1 && self.dock.plate.has(p.0, p.1) {
                 let at = self.along(p.0, self.dock.reserve(&self.cfg));
                 let line = self.dock.rects.iter().zip(&self.dock.items).find(|(r, i)| i.divider() && r.has(p.0, p.1));
-                let menu = match line {
-                    Some((_, i)) => vec![crate::popup::mi(t!("menu.divider.remove"), crate::popup::Act::Unpin(i.key.clone()))],
-                    None => self.dock_self_menu(),
-                };
+                let menu = dock_context(self.dock_self_menu(), line.map(|(_, i)| i.key.as_str()));
                 self.open(Kind::Menu(menu), at);
             }
             return;
@@ -2172,7 +2176,7 @@ impl App {
         if let Some(icon) = icon {
             let (x, y) = cursor_pt();
             // 不再发送第二次单击或启动进程，避免把已经打开的窗口切回托盘。
-            tray::click(&icon, 0, tray::Phase::Dbl, x, y);
+            tray::click(&icon, 0, tray::Phase::Dbl, (x, y), None);
         }
     }
     fn app_click(&mut self, it: &Item) {
@@ -3127,6 +3131,17 @@ mod tests {
         it.wins.clear();
         it.exe = r"C:\Everything\MyEverything.exe".into();
         assert_eq!(click(&it, None), ClickAct::TrayWake);
+    }
+    #[test]
+    fn manual_divider_keeps_the_normal_dock_actions() {
+        let menu = || dock_menu_items(&crate::config::Config::default(), "m", false);
+        let empty = dock_context(menu(), None);
+        let divider = dock_context(menu(), Some("#divider:7"));
+        assert!(matches!(&divider[0].act, Act::Unpin(k) if k == "#divider:7"));
+        let action = |m: &Mi| std::mem::discriminant(&m.act);
+        assert!(divider[2..].iter().map(action).eq(empty.iter().map(action)));
+        assert!(divider.iter().any(|m| matches!(m.act, Act::Settings)));
+        assert!(!empty.iter().any(|m| matches!(m.act, Act::Unpin(_))));
     }
     #[test]
     fn user_dividers_share_pin_order_only() {

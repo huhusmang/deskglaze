@@ -1879,14 +1879,15 @@ impl App {
     fn stack(&self, dock: bool, hide: bool) -> f32 {
         let c = &self.cfg;
         // 自动隐藏的顶栏不占地方；上面还有一直显示的 Dock 时，Dock 的位置没变，仍要一起算
-        let bar = if hide && c.bar_autohide && c.low() && !dock { 0.0 } else { c.bar_bot() };
+        let bar = if hide && c.low() && (c.floating_bar() || c.bar_autohide && !dock) { 0.0 } else { c.bar_bot() };
         bar + if dock { self.dock.reserve(c) } else { 0.0 }
     }
     /// 顶部 Dock 紧挨顶栏下沿。顶栏收起也不移动常驻 Dock。
     pub fn ceiling(&self, hide: bool) -> f32 {
         let c = &self.cfg;
         if c.dock_on() && c.dock_pos == 3 && !(hide && c.autohide) {
-            c.bar_top() + self.dock.reserve(c)
+            let bar = if hide && c.floating_bar() { 0.0 } else { c.bar_top() };
+            bar + self.dock.reserve(c)
         } else if hide { c.top_reserve(self.bar.blocked) } else { c.bar_top() }
     }
     /// 各边要占的物理像素：左 上 右 下
@@ -2472,7 +2473,10 @@ impl App {
             let previous = a.full_win;
             a.full_win = a.full_now(&front);
             let full = a.full_win != 0;
-            if full == a.full { return; }
+            if full == a.full {
+                if full && previous != a.full_win && a.cfg.bar_in_fullscreen() { a.raise_full_bar(); }
+                return;
+            }
             // 只记多屏上的状态变化，限制日志量，不采集标题和进程路径。
             static CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if !a.rest.is_empty() && CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -2490,7 +2494,7 @@ impl App {
                 a.bar.mouse = false;
                 a.bar.hover = None;
                 a.tray_hover(crate::bar::TrayFrom::Bar, None);
-                a.bar.surf.show(false);
+                if !a.cfg.bar_in_fullscreen() { a.bar.surf.show(false); }
                 a.bar.edge = None;
                 a.bar.sensor.show(false);
                 a.place_slot(None);
@@ -2500,7 +2504,8 @@ impl App {
             // 退出全屏：顶栏、Dock 从屏幕边上滑出来。先按收起的样子画好再露面，不会闪一下
             if !full {
                 if a.cfg.slide_fx && a.fx_ok() {
-                    (a.bar.hide, a.dock.hide) = (1.0, 1.0);
+                    if !a.cfg.bar_in_fullscreen() { a.bar.hide = 1.0; }
+                    a.dock.hide = 1.0;
                     (a.bar.last, a.dock.last) = (Instant::now(), Instant::now());
                 }
                 a.draw_bar();
@@ -2509,7 +2514,14 @@ impl App {
             }
             a.dock.surf.show(!full && a.cfg.dock_on());
             // 藏起来以后把玻璃收掉：留着的话，退出全屏时会先按原来的位置闪一下空底板，再滑出来
-            if full { for s in [&a.bar.surf, &a.dock.surf] { s.glass(None, 0.0, 0.0); } }
+            if full {
+                a.dock.surf.glass(None, 0.0, 0.0);
+                if a.cfg.bar_in_fullscreen() {
+                    a.bar.hide = 0.0;
+                    a.draw_bar();
+                    a.raise_full_bar();
+                } else { a.bar.surf.glass(None, 0.0, 0.0); }
+            }
         });
         self.sync_capture(false);
         // 直接从一个全屏应用切到另一个时，新的窗口可能盖住原来的感应区。
@@ -2633,11 +2645,13 @@ impl App {
 
     pub fn info_async(&self) {
         let ui = self.ctl.0 as isize;
+        let brightness = self.cfg.ctl_on("bright");
         let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let (wifi, bt) = sys::radios();
             let ssid = if wifi == Some(false) { None } else { crate::wifi::connected_ssid() };
-            *INFO.lock().unwrap() = Some(Info { wifi, ssid, bt, media: sys::media(), bright: sys::brightness(), gear: if bt == Some(false) { vec![] } else { crate::gear::list() } });
+            let bright = if brightness { sys::brightness() } else { None };
+            *INFO.lock().unwrap() = Some(Info { wifi, ssid, bt, media: sys::media(), bright, gear: if bt == Some(false) { vec![] } else { crate::gear::list() } });
             let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_INFO), LPARAM(0));
             CoUninitialize();
         });
@@ -3173,7 +3187,12 @@ impl App {
             }
             Ev::AltTabUp(sid) => self.switcher_commit_any(sid),
             Ev::AltTabCancel(sid) => self.switcher_cancel_any(sid),
-            Ev::Display => { self.tray_drag_cancel(); self.each(|a| a.cancel_plugin_drag()); self.timer(T_DISPLAY, 600); }
+            Ev::Display => {
+                crate::brightness::invalidate();
+                self.tray_drag_cancel();
+                self.each(|a| a.cancel_plugin_drag());
+                self.timer(T_DISPLAY, 600);
+            }
             Ev::DisplayOff(off) => self.display_changed(off),
             Ev::Text => self.check_displays(),
             Ev::Theme => {
@@ -3234,8 +3253,11 @@ impl App {
                 if VIRTUAL_KEY(k) == VK_ESCAPE && self.bar.plugin_drag.is_some() { self.cancel_plugin_drag(); return; }
                 if VIRTUAL_KEY(k) == VK_ESCAPE && self.tray_drag.is_some() { self.tray_drag_cancel(); return; }
                 if VIRTUAL_KEY(k) == VK_ESCAPE && self.apps_drag_cancel(true) { return; }
-                if self.is_pop(h) { self.pop_key(k) }
+                if self.is_isle(h) { self.clip_search_key(k); }
+                else if self.is_pop(h) { self.pop_key(k) }
             }
+            Ev::Char(h, c) if self.is_isle(h) => self.clip_search_char(c),
+            Ev::Blur(h) if self.is_isle(h) => self.clip_search_blur(),
             Ev::Char(h, c) => if self.is_pop(h) { self.pop_char(c) },
             Ev::Blur(_) if matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) => { let _ = self.finish_prefs(); }
             Ev::Blur(h) if matches!(self.pop, Some(Popup { kind: Kind::Switcher, .. })) && self.is_pop(h) => self.switcher_cancel(),
@@ -3344,6 +3366,7 @@ impl App {
         self.release_switcher_cache();
         self.toast = None;
         let stale = self.stale(&all);
+        if stale || self.id != i.id || self.mon != i.mon { crate::brightness::invalidate(); }
         if k != self.scale {
             let same = (&i.id, s) == (&self.id, self.screen);
             // 设置窗口要关掉：没写完的先存下
@@ -3963,7 +3986,7 @@ impl App {
             let mon = crate::view::mon_of(h);
             let v = self.view_on(mon);
             self.at_view(v, |a| {
-                if a.mon == mon && a.cfg.bar_on() && !a.cfg.low() && !a.cfg.bar_autohide {
+                if a.mon == mon && a.cfg.bar_on() && !a.cfg.low() && !a.cfg.bar_autohide && !a.cfg.floating_bar() {
                     a.check_reserve();
                     tasks::watch_restore(h, mon, a.edges()[1]);
                 }

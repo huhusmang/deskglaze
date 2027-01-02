@@ -31,9 +31,72 @@ impl Drop for Slow { fn drop(&mut self) { let t = self.0.elapsed().as_millis(); 
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
 thread_local! {
+    /// 只记录被测窗口已成功提交给 Windows 的整层不透明度。
+    static ALPHA: std::cell::Cell<(isize, u8)> = const { std::cell::Cell::new((0, 0)) };
     /// 耗时探针（毫秒）：0 排版 1 绘制 2 取像素 3 提交 4 画了几次 5 只挪位置的提交 6 其中底板 7 绑定画布 8 收尾
     pub static APP_LAP: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     pub static LAP: std::cell::Cell<[f32; 9]> = const { std::cell::Cell::new([0.0; 9]) };
+}
+pub(crate) fn observe_alpha(hwnd: HWND, alpha: u8) {
+    let h = hwnd.0 as isize;
+    if ALPHA.get().0 == h { ALPHA.set((h, alpha)); }
+}
+
+fn check_floating_bar(a: &mut app::App) {
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(!SHOW.load(Relaxed), "barfloat 只在离屏模式运行");
+    let (old, old_hide, old_mouse) = (a.cfg.o, a.bar.hide, a.bar.mouse);
+    let was_full = FULL.swap(false, Relaxed);
+    let desktop = unsafe { GetShellWindow() };
+    a.check_full_for(desktop);
+    a.cfg.o = config::Opts {
+        bar: true, no_bar: false, bar_float: true, bar_autohide: false, bar_float_opacity: 0.6,
+        bar_pos: 0, dock: false, slide_fx: false, ..old
+    };
+    a.bar.hide = 0.0;
+    a.bar.mouse = false;
+    let hwnd = a.bar.surf.hwnd;
+    let h = hwnd.0 as isize;
+    let check = |a: &mut app::App, alpha: u8, pass: bool| {
+        ALPHA.set((h, 0));
+        a.draw_bar();
+        assert!(a.bar.surf.shown.get() && !a.bar.sensor.shown.get());
+        assert_eq!(ALPHA.get().1, alpha);
+        let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(style & WS_EX_LAYERED.0, 0);
+        assert_eq!(style & WS_EX_TRANSPARENT.0 != 0, pass);
+    };
+    for pos in [0, 1] {
+        a.cfg.bar_pos = pos;
+        assert_eq!(a.edges(), [0; 4]);
+        check(a, 153, false);
+        a.on_move(h, 10, 10);
+        check(a, 255, false);
+        a.on_leave(h);
+        check(a, 153, false);
+        for mode in [2, 1, 0] {
+            a.cfg.bar_float_full = mode;
+            FULL.store(true, Relaxed);
+            a.check_full_for(desktop);
+            assert!(a.full);
+            match mode {
+                2 => check(a, 77, true),
+                1 => check(a, 153, false),
+                _ => assert!(!a.bar.surf.shown.get()),
+            }
+            FULL.store(false, Relaxed);
+            a.check_full_for(desktop);
+            assert!(!a.full);
+            check(a, 153, false);
+        }
+    }
+    ALPHA.set((0, 0));
+    a.cfg.o = old;
+    FULL.store(was_full, Relaxed);
+    a.check_full_for(desktop);
+    (a.bar.hide, a.bar.mouse) = (old_hide, old_mouse);
+    a.each(|a| { a.draw_bar(); a.draw_dock(); });
+    config::log("barfloat ok 顶底均零占位，闲置/悬停/全屏不透明度 153/255/77，已验证穿透、隐藏和恢复");
 }
 pub fn lap(i: usize, t: Instant) -> Instant { let mut v = LAP.get(); v[i] += t.elapsed().as_secs_f32() * 1000.0; LAP.set(v); Instant::now() }
 pub fn count(i: usize) { let mut v = LAP.get(); v[i] += 1.0; LAP.set(v); }
@@ -66,6 +129,102 @@ fn uiwait() {
     pump(100);
     with(|a| { let id = a.panel_id(); config::log(&format!("面板 {id:?} 用时 {} ms，{:?}", t.elapsed().as_millis(), a.plugins.list.iter().find(|p| Some(&p.id) == id.as_ref()).map(|p| (p.els().len(), p.bar.text.clone(), p.err.clone())))); });
 }
+/// 只投递进程内的热键和字符，检查复制动作但不执行。文件搜索插件可选。
+fn check_search() {
+    use popup::Act;
+    assert!(!SHOW.load(std::sync::atomic::Ordering::Relaxed));
+    let mut old = None;
+    let mut shortcut = 0;
+    let mut files = false;
+    with(|a| {
+        a.on_pop(|a| a.close_pop());
+        old = Some((a.cfg.clone(), a.apps_as));
+        files = a.plugins.list.iter().any(|p| p.id == "file-search" && p.on);
+        a.cfg.apps_files = 0;
+        a.cfg.hotkeys.push(config::Hotkey { keys: "alt+space".into(), target: ":apps:6".into(), args: String::new() });
+        shortcut = a.cfg.hotkeys.len();
+    });
+    emit(Ev::Hotkey(shortcut));
+    pump(250);
+    for (q, expected) in [("2+3*4", "14"), ("1.5小时转分钟", "90 分钟"), ("32°F to °C", "0 °C")] {
+        with(|a| a.on_pop(|a| {
+            assert_eq!(a.view(), 6);
+            a.pop_char(1); // 全选上一次的输入
+            for c in q.encode_utf16() { a.pop_char(c); }
+            assert!(matches!(a.plugins.seek.answer_action(), Some(Act::Copy(s)) if s == expected));
+        }));
+        pump(450);
+        with(|a| a.on_pop(|a| {
+            let p = a.pop.as_ref().unwrap();
+            assert_eq!(p.query, q);
+            let copies = |act: &Act| matches!(act, Act::Copy(s) if s == expected);
+            assert!(p.find(&copies).is_some());
+            let geo = a.apps_geo.borrow();
+            assert!(geo.nav.first().is_some_and(|n| copies(&n.act)));
+            assert_eq!(geo.nav.iter().filter(|n| copies(&n.act)).count(), 1);
+        }));
+    }
+    with(|a| a.on_pop(|a| {
+        a.close_pop();
+        assert!(a.plugins.seek.answer_action().is_none());
+    }));
+    config::log("issue245 ok 聚焦即时算式和中英单位换算，命中区与首个键盘操作一致");
+    if files {
+        const ID: &str = "file-search";
+        const QUERY: &str = "__deskglaze_issue245_probe__";
+        let mut rev = 0;
+        with(|a| {
+            a.cfg.zones = Default::default();
+            a.cfg.dock_tray = false;
+            a.cfg.hotkeys[shortcut - 1].target = format!(":plugin:{ID}");
+            a.draw_bars();
+            a.plug_tick();
+            assert!(!a.shows_plugs() && !a.plugins.quick(ID));
+            rev = a.plugins.list.iter().find(|p| p.id == ID).unwrap().ui_rev;
+        });
+        emit(Ev::Hotkey(shortcut));
+        let wait_for = |before: u32, ready: &dyn Fn(&plugin::Plugin) -> bool| {
+            let start = Instant::now();
+            loop {
+                pump(50);
+                let mut done = None;
+                with(|a| a.on_pop(|a| {
+                    assert_eq!(a.panel_id().as_deref(), Some(ID));
+                    let p = a.plugins.list.iter().find(|p| p.id == ID).unwrap();
+                    assert!(a.plugins.quick(ID) && p.err.is_empty(), "file-search 未运行或载入失败");
+                    if p.ui_rev != before && a.panel_input_live().is_some() && ready(p) { done = Some(p.ui_rev); }
+                }));
+                if let Some(n) = done { return n; }
+                assert!(start.elapsed().as_secs() < 15, "file-search 未更新面板");
+            }
+        };
+        rev = wait_for(rev, &|_| true);
+        with(|a| a.on_pop(|a| for c in QUERY.encode_utf16() { a.pop_char(c); }));
+        // 后端未安装也应返回“重试”控件，不能只收到“正在搜索”就判定通过。
+        let want = std::env::var("DESKGLAZE_245_EXPECT").ok();
+        wait_for(rev, &|p| p.els().iter().any(|e| match &want {
+            Some(name) => e.tag == panel::Tag::Row && e.text == *name,
+            None => e.tag == panel::Tag::Row || e.text.contains(QUERY) || e.act == "retry",
+        }));
+        if let Some(name) = want { config::log(&format!("issue245 matched {name}")); }
+        with(|a| a.on_pop(|a| {
+            assert_eq!(a.pop.as_ref().unwrap().query, QUERY);
+            assert!(!a.panel_stale());
+            a.close_pop();
+        }));
+        pump(150);
+        with(|a| assert!(!a.plugins.quick(ID)));
+        config::log("issue245 ok 隐藏顶栏插件模块后可用快捷键启动文件搜索，实时输入收到回复且关闭后已释放");
+    } else {
+        config::log("issue245 未启用 file-search，跳过插件场景");
+    }
+    with(|a| {
+        (a.cfg, a.apps_as) = old.take().unwrap();
+        a.draw_bars();
+        a.plug_tick();
+    });
+}
+
 fn cpu() -> Duration {
     use windows::Win32::System::Threading::*;
     let mut t = [FILETIME::default(); 4];
@@ -316,6 +475,19 @@ pub fn run() {
                     a.close_pop();
                 });
                 say("appsconfirm ok".into());
+            }
+            "issue245" => check_search(),
+            "agenda" => {
+                with(|a| {
+                    a.cfg.cal_show = true;
+                    a.open(popup::Kind::Clock, popup::At::Center);
+                    caldav::sample_agenda();
+                    a.draw_pop();
+                });
+                pump(420);
+                save("agenda");
+                with(|a| a.close_pop());
+                say("agenda ok".into());
             }
             "checksettings" => {
                 with(|a| a.check_settings_layouts());
@@ -953,6 +1125,34 @@ pub fn run() {
             }
             "plugfull" => { FULL.store(v == "1", std::sync::atomic::Ordering::Relaxed); pump(1200); with(|a| say(format!("全屏={}", a.all_full()))); }
             "plugon" => { let (id, on) = v.split_once('/').unwrap_or((v, "1")); with(|a| { let on: Vec<String> = if on == "1" { vec![id.into()] } else { vec![] }; a.plugins.sync(&on, false); a.plug_sync(); }); pump(100); }
+            "barfloat" => with(|a| a.each(|a| {
+                check_floating_bar(a);
+                say(format!("barfloat 屏幕={:?} 缩放={}", a.screen, a.scale));
+            })),
+            "dualcontrol" => {
+                assert!(!SHOW.load(std::sync::atomic::Ordering::Relaxed));
+                let mut count = 0;
+                with(|a| count = a.rest.len() + 1);
+                for n in 0..count {
+                    let view = n.checked_sub(1);
+                    with(|a| a.at_view(view, |a| a.open(popup::Kind::Control, popup::At::Center)));
+                    pump(1100);
+                    with(|a| a.at_view(view, |a| {
+                        a.draw_pop();
+                        let p = a.pop.as_ref().unwrap();
+                        let s = a.screen;
+                        let f = &p.surf;
+                        assert!(matches!(p.kind, popup::Kind::Control));
+                        assert!(f.x >= s.left && f.y >= s.top && f.x+f.w <= s.right && f.y+f.h <= s.bottom);
+                        say(format!("控制中心 屏幕={n} 缩放={} 位置={:?} 内屏亮度={} 外屏亮度={}",
+                            a.scale, (f.x, f.y, f.w, f.h),
+                            p.find(&|k| matches!(k, popup::Act::Bright(None))).is_some(),
+                            p.find(&|k| matches!(k, popup::Act::Bright(Some(_)))).is_some()));
+                        f.save(&out.join(format!("dual-{n}-control.bmp")));
+                        a.close_pop();
+                    }));
+                }
+            }
             "tuck" => {
                 let on = v == "1";
                 with(|a| {
@@ -2310,6 +2510,14 @@ pub fn run() {
                     with(|a| { a.isle.clips = ["https://example.com/a/very/long/path?query=1", "第一行\n    第二行，带缩进", "短", "四", "五"].map(|s| island::Clip::new(s.into())).into(); if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); });
                     pump(500);
                 }
+            }
+            "islefilters" => {
+                for (step, name) in ["all", "files", "reset", "search", "confirm", "pinned", "remaining"].into_iter().enumerate() {
+                    with(|a| island::clip_filters(a, step));
+                    pump(720);
+                    save(&format!("clips-{name}"));
+                }
+                say("islefilters ok".into());
             }
             "isleclips" => {
                 let mut key = 0;

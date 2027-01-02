@@ -19,7 +19,42 @@ const GAP: f32 = 6.0;
 const NEAR: f32 = 20.0;
 
 #[derive(Clone, Copy)]
+pub struct Anchor { pub bar: RECT, pub x: i32, pub low: bool, pub scale: f32 }
+
+impl Anchor {
+    // 所有直接来自顶栏的菜单使用同一条基线，左右放不下才翻转。
+    fn position(self, win: RECT, work: RECT) -> Option<(i32, i32)> {
+        let (w, h) = (win.right - win.left, win.bottom - win.top);
+        if w <= 0 || h <= 0 || w > work.right - work.left { return None; }
+        let x = if self.x + w <= work.right { self.x } else { self.x - w };
+        let x = x.clamp(work.left, work.right - w);
+        let gap = (GAP * self.scale).round() as i32;
+        let y = if self.low {
+            let bottom = self.bar.top.min(work.bottom);
+            if h > bottom - work.top { return None; }
+            (bottom - h - gap).max(work.top)
+        } else {
+            let top = self.bar.bottom.max(work.top);
+            if h > work.bottom - top { return None; }
+            (top + gap).min(work.bottom - h)
+        };
+        Some((x, y))
+    }
+
+    // 自绘菜单需要同时满足窗口属性和位置约束，不能把刚启动的应用主窗口搬过来。
+    fn near(self, win: RECT) -> bool {
+        let slack = (64. * self.scale) as i32;
+        let edge = if self.low { win.bottom - self.bar.top } else { win.top - self.bar.bottom };
+        edge.abs() <= slack + self.bar.bottom - self.bar.top
+            && win.left - slack <= self.x && self.x <= win.right + slack
+            && win.right - win.left >= (64. * self.scale) as i32
+            && win.bottom - win.top >= (18. * self.scale) as i32
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Watch {
+    anchor: Option<Anchor>,
     hook: isize, pid: u32, start: Instant, left: u8,
     menu: Option<(i32, i32)>,
     /// 一次右键只定位第一个菜单，后续的子菜单由应用摆放。
@@ -130,7 +165,7 @@ fn flies(h: HWND) -> bool {
 fn stop() { if let Some(w) = NOW.take() { unsafe { let _ = UnhookWinEvent(HWINEVENTHOOK(w.hook as _)); } } }
 
 /// 点了 pid 的托盘图标，在转告它之前调用。menu 是右键点的位置，左键为空
-pub fn watch(pid: u32, menu: Option<(i32, i32)>, released: bool) {
+pub fn watch(pid: u32, menu: Option<(i32, i32)>, released: bool, anchor: Option<Anchor>) {
     // 快速点按时，按下触发的 SHOW 可能还在队列里。松手只更新位置，不换钩子，
     // 也不把已经弹出的菜单的子菜单当成首个弹窗。
     if released && menu.is_some() {
@@ -140,10 +175,10 @@ pub fn watch(pid: u32, menu: Option<(i32, i32)>, released: bool) {
         }
     }
     stop();
-    // 顶栏在底部、没有顶栏时不用管
-    if pid == 0 || !crate::tray::BAR.lock().unwrap().is_some_and(|b| b.1 == windows::Win32::UI::Shell::ABE_TOP) { return; }
+    // 没有直接命中顶栏图标时仍沿用原有弹窗避让策略。
+    if pid == 0 || anchor.is_none() && !crate::tray::BAR.lock().unwrap().is_some_and(|b| b.1 == windows::Win32::UI::Shell::ABE_TOP) { return; }
     let k = unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), pid, 0, WINEVENT_OUTOFCONTEXT) };
-    if !k.is_invalid() { NOW.set(Some(Watch { hook: k.0 as isize, pid, start: Instant::now(), left: TRIES, menu, placed: false })); }
+    if !k.is_invalid() { NOW.set(Some(Watch { hook: k.0 as isize, pid, start: Instant::now(), left: TRIES, menu, anchor, placed: false })); }
 }
 
 unsafe extern "system" fn on_event(hook: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
@@ -151,9 +186,29 @@ unsafe extern "system" fn on_event(hook: HWINEVENTHOOK, ev: u32, h: HWND, obj: i
     if w.hook != hook.0 as isize { return; }
     if w.left == 0 || w.start.elapsed() > WATCH { return stop(); }
     if obj != 0 || child != 0 || h.0.is_null() || !matches!(ev, EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_UNCLOAKED) { return; }
-    if w.placed { return; }
+    if w.placed || crate::taskbar::pid_of(h) != w.pid { return; }
     if let Some(pt) = w.menu.filter(|_| ev == EVENT_OBJECT_SHOW && w.start.elapsed() < Duration::from_millis(800)) {
-        if tray_menu(h) && IsWindowVisible(h).as_bool() {
+        let standard = tray_menu(h);
+        if let Some(anchor) = w.anchor {
+            if !IsWindowVisible(h).as_bool() { return; }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() { return; }
+            let st = GetWindowLongW(h, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let popup = (st & (WS_POPUP.0 | WS_CAPTION.0 | WS_THICKFRAME.0)) == WS_POPUP.0
+                && ex & WS_EX_APPWINDOW.0 == 0 && anchor.near(r) && flies(h)
+                && (ex & WS_EX_TOOLWINDOW.0 != 0 || GetWindow(h, GW_OWNER).is_ok() || crate::tasks::title_of(h).is_empty())
+                && !matches!(crate::tasks::class_of(h).as_str(), "tooltips_class32" | "SysShadow");
+            if standard || popup {
+                let Some(work) = crate::view::work_of(crate::view::mon_at(pt.0, pt.1)) else { return };
+                let Some((x, y)) = anchor.position(r, work) else { return };
+                NOW.set(Some(Watch { placed: true, ..w }));
+                if (r.left, r.top) != (x, y) {
+                    let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                }
+                return;
+            }
+        } else if standard && IsWindowVisible(h).as_bool() {
             NOW.set(Some(Watch { placed: true, ..w }));
             let Some(work) = crate::view::work_of(crate::view::mon_at(pt.0, pt.1)) else { return };
             let mut r = RECT::default();
@@ -166,6 +221,8 @@ unsafe extern "system" fn on_event(hook: HWINEVENTHOOK, ev: u32, h: HWND, obj: i
             return;
         }
     }
+    // 顶栏右键只认首次弹出的目标菜单，不让无关窗口的位置变化触发全局避让。
+    if w.anchor.is_some() { return; }
     // 按着鼠标时位置在变：可能是主人自己在拖。刚出现的不算，有的程序按下就弹
     if ev == EVENT_OBJECT_LOCATIONCHANGE && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 || !flies(h) { return; }
     if unsafe { nudge(h, w.menu) } == Some(true) { NOW.set(Some(Watch { left: w.left - 1, ..w })); }
@@ -215,6 +272,20 @@ mod tests {
     }
 
     #[test]
+    fn bar_menus_align_across_positions_and_negative_monitors() {
+        let a = Anchor { bar: rc(-1920, -200, 0, -152), x: -80, low: false, scale: 1.5 };
+        let work = rc(-1920, -200, 0, 880);
+        for m in [rc(-95, -184, 105, -114), rc(-280, -200, -80, -130)] {
+            assert!(a.near(m));
+            assert_eq!(a.position(m, work), Some((-280, -143)));
+        }
+        assert!(!a.near(rc(-1920, -200, -1720, -100)));
+        let b = Anchor { bar: rc(0, 1050, 1920, 1080), low: true, scale: 1., x: 30 };
+        assert_eq!(b.position(rc(0, 0, 180, 60), rc(0, 0, 1920, 1050)), Some((30, 984)));
+        assert_eq!(b.position(rc(0, 0, 180, 1080), rc(0, 0, 1920, 1050)), None);
+    }
+
+    #[test]
     fn menus_at_the_mouse_stay() {
         // OneDrive 右键也是弹出主面板（125% 缩放实测）：不是从鼠标那里出来的
         assert!(!at_mouse(rc(1714, 0, 2164, 800), (1948, 18), 25));
@@ -234,6 +305,57 @@ mod tests {
             assert_eq!(menu_position(rc(400, 100, 600, 270), work, pt, 20), None);
         }
         assert_eq!(menu_position(menu, rc(0, 0, 190, 180), (100, 100), 20), None);
+    }
+
+    // 只用测试进程自己的透明窗口，走实际 WinEvent 钩子。覆盖同进程无关窗口与二级菜单。
+    #[test]
+    #[ignore = "需要交互式 Windows 桌面及可用显示器"]
+    fn live_tray_anchor() {
+        unsafe {
+            use windows::Win32::UI::HiDpi::*;
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let screens = crate::view::displays();
+            assert!(!screens.is_empty());
+            let pump = || {
+                let start = Instant::now();
+                let mut m = MSG::default();
+                while start.elapsed() < Duration::from_millis(140) {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            for s in screens {
+                let work = crate::view::work_of(s.mon).unwrap();
+                for low in [false, true] {
+                    let x = (work.left + work.right) / 2;
+                    let y = if low { work.bottom - 40 } else { work.top };
+                    let a = Anchor { bar: rc(work.left, y, work.right, y + 40), x, low, scale: s.dpi };
+                    let p = if low { y + 20 - 160 } else { y + 20 };
+                    let mk = |flags, name| {
+                        let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | flags, w!("STATIC"), name,
+                            WS_POPUP, x + 8, p, 210, 160, None, None, None, None).unwrap();
+                        SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).unwrap();
+                        h
+                    };
+                    let pos = |h| { let mut r = RECT::default(); GetWindowRect(h, &mut r).unwrap(); (r.left, r.top) };
+                    let unrelated = mk(WINDOW_EX_STYLE::default(), w!("Document"));
+                    let menu = mk(WS_EX_TOOLWINDOW, w!(""));
+                    let child = mk(WS_EX_TOOLWINDOW, w!(""));
+                    let expected = a.position(rc(0, 0, 210, 160), work).unwrap();
+                    watch(std::process::id(), Some((x, y + 20)), false, Some(a));
+                    let _ = ShowWindow(unrelated, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(menu, SW_SHOWNOACTIVATE);
+                    pump();
+                    let _ = ShowWindow(child, SW_SHOWNOACTIVATE);
+                    pump();
+                    let results = (pos(unrelated), pos(menu), pos(child));
+                    stop();
+                    for h in [unrelated, menu, child] { let _ = DestroyWindow(h); }
+                    println!("work {work:?}, bottom {low}, positions {results:?}");
+                    assert_eq!(results, ((x + 8, p), expected, (x + 8, p)));
+                }
+            }
+        }
     }
 
     /// 真的弹一个窗口（会在屏幕上闪一下），只动自己的窗口：cargo test live_flyout -- --ignored --nocapture
@@ -256,7 +378,7 @@ mod tests {
             assert_eq!(top(fly), 0);
             let _ = ShowWindow(fly, SW_HIDE);
             // 点过之后：弹窗移下来，同时出现的普通窗口不动
-            watch(std::process::id(), None, false);
+            watch(std::process::id(), None, false, None);
             let _ = ShowWindow(fly, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(main, SW_SHOWNOACTIVATE);
             pump(200);
@@ -270,7 +392,7 @@ mod tests {
             let menu = mk(WS_EX_TOPMOST, WS_POPUP, 1400);
             let _ = ShowWindow(fly, SW_HIDE);
             let _ = SetWindowPos(menu, None, 1100, 18, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            watch(std::process::id(), Some((1100, 18)), false);
+            watch(std::process::id(), Some((1100, 18)), false, None);
             let _ = ShowWindow(fly, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(menu, SW_SHOWNOACTIVATE);
             pump(200);
@@ -282,9 +404,9 @@ mod tests {
             let popup = |x| CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class, None,
                 WS_POPUP, x, 0, 200, 170, None, None, None, None).unwrap();
             let (first, sub) = (popup(0), popup(100));
-            watch(std::process::id(), Some((600, 200)), false);
+            watch(std::process::id(), Some((600, 200)), false, None);
             let _ = ShowWindow(first, SW_SHOWNOACTIVATE);
-            watch(std::process::id(), Some((601, 200)), true);
+            watch(std::process::id(), Some((601, 200)), true, None);
             pump(150);
             let _ = ShowWindow(sub, SW_SHOWNOACTIVATE);
             pump(150);

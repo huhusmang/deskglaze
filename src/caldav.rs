@@ -19,6 +19,9 @@ pub struct Event {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
+    /// 缺少 DTEND 时仅给索引预留时长，避免把估计值当作日程安排。
+    #[serde(default)]
+    pub has_end: bool,
     /// 远端的事件标识；用于区分"同一时间同一标题但其实是两个事件"的情况
     #[serde(default)]
     pub uid: String,
@@ -287,6 +290,21 @@ pub fn report_error(id: &str, msg: String) {
     if !msg.is_empty() { s.errors.push((id.to_string(), msg)); }
 }
 pub fn events() -> std::sync::Arc<Vec<Event>> { std::sync::Arc::clone(&state().lock().unwrap().events) }
+
+#[cfg(feature = "shot")]
+pub(crate) fn sample_agenda() {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let day = days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64);
+    let date = |d| { let (y, m, n) = civil(d); format!("{y:04}{m:02}{n:02}") };
+    let (today, next) = (date(day), date(day + 1));
+    let events = parse_events(&format!(
+        "BEGIN:VEVENT\nDTSTART;VALUE=DATE:{today}\nSUMMARY:全天事项\nEND:VEVENT\n\
+         BEGIN:VEVENT\nDTSTART:{today}T110000\nDTEND:{today}T124500\nSUMMARY:团队周会\nEND:VEVENT\n\
+         BEGIN:VEVENT\nDTSTART:{today}T233000\nDTEND:{next}T013000\nSUMMARY:跨天日程\nEND:VEVENT"
+    ), "iCloud").unwrap();
+    assert_eq!(events.len(), 3);
+    state().lock().unwrap().events = std::sync::Arc::new(events);
+}
 
 /// 日程缓存用 DPAPI 加密保存，和凭据一样只有当前 Windows 用户能解开
 fn load_cache(id: &str) -> Vec<Event> {
@@ -1129,7 +1147,7 @@ fn parse_event(block: &str, calendar: &str, calendar_id: &str) -> Option<Event> 
     };
     let title = unescape(&field(block, "SUMMARY").unwrap_or_else(|| "（无标题）".into()));
     let uid = field(block, "UID").unwrap_or_default();
-    Some(Event { title, calendar: calendar.into(), start, end, all_day, uid, tz, zone, calendar_id: calendar_id.into(), source_id: String::new() })
+    Some(Event { title, calendar: calendar.into(), start, end, all_day, has_end: de.is_some(), uid, tz, zone, calendar_id: calendar_id.into(), source_id: String::new() })
 }
 /// 解析时间字段，同时返回 (UTC 时刻, 该时刻的本地偏移, 事件自己的时区)：
 /// 时区是 "Z"（UTC）、空（浮动时间）或 TZID；重复规则按本地日期递推时要用
@@ -1383,6 +1401,7 @@ mod tests {
         assert!(!e[0].all_day);
         assert_eq!(e[0].start, utc("20261229T093000").unwrap());
         assert_eq!(e[0].end, utc("20261229T103000").unwrap());
+        assert!(e[0].has_end);
         assert_eq!(e[0].end - e[0].start, 3600);
         // 真正的全天事件仍然是全天
         let all = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261229\r\nSUMMARY:休息\r\nEND:VEVENT";
@@ -1470,12 +1489,12 @@ mod tests {
         let e = parse_events(ics, "工作").unwrap();
         assert_eq!(e.len(), 4);
         assert_eq!(e[3].start - e[0].start, 3 * 7 * 86400);
-        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
+        let old = vec![Event { title: "旧".into(), calendar: "工作".into(), start: 100, end: 200, all_day: false, has_end: true, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
         let merged = merge_events(old, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4, "刷新窗口内的旧数据应由新结果替换");
         let merged = merge_events(merged, e.clone(), 0, 500);
         assert_eq!(merged.len(), 4);
-        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
+        let old = vec![Event { title: "更早".into(), calendar: "工作".into(), start: 10, end: 20, all_day: false, has_end: true, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() }];
         let merged = merge_events(old, e.clone(), 100_000, 200_000);
         assert_eq!(merged.len(), 5, "刷新窗口外的历史必须保留");
     }
@@ -1485,8 +1504,8 @@ mod tests {
         let now = 1_000_000i64;
         let day = 86400i64;
         let old = vec![
-            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
-            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
+            Event { title: "窗口内外沿".into(), calendar: "工作".into(), start: now - 580 * day, end: now - 580 * day + 3600, all_day: false, has_end: true, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
+            Event { title: "窗口内".into(), calendar: "工作".into(), start: now - 100 * day, end: now - 100 * day + 3600, all_day: false, has_end: true, uid: String::new(), tz: 0, zone: String::new(), calendar_id: String::new(), source_id: String::new() },
         ];
         let merged = merge_events(old, vec![], now - 565 * day, now + 565 * day);
         assert_eq!(merged.len(), 1, "窗口外的旧历史应保留，窗口内由新结果替换");
@@ -1714,6 +1733,7 @@ mod tests {
         // 没有 DTEND 才是默认一小时
         let ics2 = "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Shanghai:20260701T120000\r\nSUMMARY:会议\r\nEND:VEVENT";
         let e = parse_events(ics2, "x").unwrap();
+        assert!(!e[0].has_end);
         assert_eq!(e[0].end - e[0].start, 3600);
     }
     #[test]

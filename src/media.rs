@@ -36,6 +36,8 @@ pub struct Now {
     old: Option<(f64, Instant)>,
     pub cover: Option<std::sync::Arc<Pixels>>,
     cover_hash: u64,
+    /// 同一首歌也可能先后上报多个封面，迟到的任务不能覆盖新画面。
+    cover_request: u64,
     /// 换歌或封面更新时递增
     pub rev: u64,
     lyrics: Vec<(f64, String)>,
@@ -77,6 +79,8 @@ struct TrackWait {
     toggle: Option<(String, Instant)>,
     /// 首次发现加载中时确定的截止时间。
     until: Option<Instant>,
+    // 有些播放器先重置时间轴，稍后才填入歌名且不再通知。
+    check: Option<(Instant, Instant)>,
 }
 
 impl TrackWait {
@@ -96,12 +100,24 @@ impl TrackWait {
     fn transport(&mut self, app: String, command: u8, now: Instant) {
         if matches!(command, 0 | 2) {
             self.toggle = None;
+            self.check = Some((now + Duration::from_millis(120), now + TRACK_GRACE));
             self.skip = Some((app, now + TRACK_GRACE));
         } else {
+            self.check = None;
             self.toggle = Some((app, now + TRACK_GRACE));
             self.skip = None;
             self.until = None;
         }
+    }
+
+    fn recheck(&mut self, now: Instant, reset: bool, changed: bool) -> Option<Instant> {
+        if changed { self.check = None; return None; }
+        if reset && self.check.is_none() { self.check = Some((now + Duration::from_millis(120), now + TRACK_GRACE)); }
+        let (next, end) = self.check?;
+        if now >= end { self.check = None; return None; }
+        let due = if now < next { next } else { (now + Duration::from_millis(260)).min(end) };
+        self.check = Some((due, end));
+        Some(due)
     }
 
     // 同一轮先暂停又丢失会话时沿用原截止时间，不能每次都再等一轮。
@@ -234,7 +250,69 @@ impl Seek {
 }
 
 #[derive(PartialEq)]
-enum Msg { Session, Props, State, Poll, Transport(String, u8, Instant), /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(Seek), Stop }
+enum Msg { Session, Props, State, Poll, Cover(u64, Option<Art>), Transport(String, u8, Instant), /** 歌词查到了：(歌, 歌词) */ Lyric(String, timed::Sheet), Seek(Seek), Stop }
+
+#[derive(PartialEq)]
+struct Art { hash: u64, pixels: Pixels, tone: u32 }
+
+struct CoverJob {
+    id: u64,
+    old_hash: u64,
+    props: GlobalSystemMediaTransportControlsSessionMediaProperties,
+}
+
+impl CoverJob {
+    fn read(&self) -> Option<Art> {
+        let bytes = cover_bytes(&self.props.Thumbnail().ok()?)?;
+        let hash = hash_bytes(&bytes);
+        if hash == self.old_hash { return None; }
+        let pixels = crate::tasks::image_bytes(&bytes, 128)?;
+        Some(Art { hash, tone: crate::wall::tone(&pixels.1), pixels })
+    }
+}
+
+// 封面流可以比歌名慢几秒。只允许一次在途读取和一个最新请求，绝不阻塞播放事件。
+#[derive(Default)]
+struct Covers { busy: bool, pending: Option<CoverJob> }
+impl Covers {
+    fn start(&mut self, tx: &Sender<Msg>) {
+        if self.busy { return; }
+        let Some(job) = self.pending.take() else { return };
+        let tx = tx.clone();
+        self.busy = std::thread::Builder::new().name("media-cover".into()).spawn(move || {
+            let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let art = job.read();
+            let id = job.id;
+            drop(job);
+            if init.is_ok() { unsafe { CoUninitialize(); } }
+            let _ = tx.send(Msg::Cover(id, art));
+        }).is_ok();
+    }
+
+    fn finish(&mut self, id: u64, art: Option<Art>, tx: &Sender<Msg>, gen: u64) {
+        self.busy = false;
+        if GEN.load(Relaxed) != gen { return; }
+        self.start(tx);
+        if let Some(art) = art {
+            let changed = {
+                let _guard = GEN_LOCK.lock().unwrap();
+                GEN.load(Relaxed) == gen && NOW.lock().unwrap().as_mut().is_some_and(|n| n.set_cover(id, art))
+            };
+            if changed { tell(); }
+        }
+    }
+}
+
+impl Now {
+    fn set_cover(&mut self, id: u64, art: Art) -> bool {
+        if self.cover_request != id || self.local.is_some() { return false; }
+        self.cover = Some(std::sync::Arc::new(art.pixels));
+        self.cover_hash = art.hash;
+        self.tone = art.tone;
+        self.rev = next_cover_rev();
+        true
+    }
+}
 
 /// 按启用的插件决定歌词与联网需求；线程开关由插件和窗口预览共同决定
 pub fn want(on: bool, lyrics: bool, online: bool, ui: HWND) {
@@ -525,7 +603,7 @@ pub fn command(s: &Session, c: u8) -> bool {
 
 fn list_sig(v: &[Entry]) -> Vec<(String, bool, bool, bool)> { v.iter().map(|e| (e.app.clone(), e.playing, e.cover, e.skip)).collect() }
 
-/// full 时重读封面流；平时只刷播放状态和切歌支持标志（同步 COM 调用，不开封面流）。
+/// 只有同一应用的同状态会话需要用封面区分。单会话换歌时不再预读一遍所有播放器的封面。
 /// 先在局部构建新表最后一次性替换，计算期间共享列表始终保留上一份快照
 fn refresh_list(m: &Manager, full: bool, gen: u64) -> bool {
     let Ok(v) = m.GetSessions() else { return false };
@@ -539,11 +617,18 @@ fn refresh_list(m: &Manager, full: bool, gen: u64) -> bool {
         let info = s.GetPlaybackInfo().ok();
         let playing = info.as_ref().and_then(|i| i.PlaybackStatus().ok()) == Some(Status::Playing);
         let skip = info.as_ref().and_then(|i| i.Controls().ok()).is_some_and(|c| c.IsPreviousEnabled().unwrap_or(false) || c.IsNextEnabled().unwrap_or(false));
-        let cover = if full { has_cover(&s) } else { prev.map(|o| o.cover).unwrap_or_else(|| has_cover(&s)) };
+        let cover = prev.is_some_and(|o| o.cover);
         let exe = prev.map(|o| o.exe.clone()).unwrap_or_else(|| {
             if app.contains('\\') || app.to_lowercase().ends_with(".exe") { Some(app.clone()) } else { crate::tasks::aumid_exe(&app) }
         });
         next.push(Entry { s, app, exe, playing, cover, skip });
+    }
+    if full && next.len() > 1 {
+        for i in 0..next.len() {
+            if next.iter().enumerate().any(|(j, e)| j != i && e.playing == next[i].playing && e.app == next[i].app) {
+                next[i].cover = has_cover(&next[i].s);
+            }
+        }
     }
     let now = list_sig(&next);
     let _g = GEN_LOCK.lock().unwrap();
@@ -565,11 +650,12 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
     let mut song = String::new();
     let installed = crate::ncm::installed();
     let mut wait = TrackWait::default();
+    let mut covers = Covers::default();
     let mut msg = Msg::Session;
     #[allow(unused_assignments)]
     'work: loop {
         // 播放器常一次触发好几个事件，合并处理。用户主动跳转时直接发给播放器。
-        if !matches!(msg, Msg::Seek(_)) { std::thread::sleep(Duration::from_millis(40)); }
+        if matches!(msg, Msg::State) { std::thread::sleep(Duration::from_millis(20)); }
         let (mut props, mut state, mut again, mut stop) = (false, false, false, false);
         let mut results = Vec::new();
         let mut seek = None;
@@ -579,6 +665,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
                 Msg::Stop => { stop = true; break; }
                 Msg::Session => (props, again) = (true, true),
                 Msg::Props => props = true,
+                Msg::Cover(id, art) => covers.finish(id, art, &tx, gen),
                 Msg::State => state = true,
                 Msg::Poll => poll = true,
                 Msg::Transport(app, command, at) => wait.transport(app, command, at),
@@ -636,7 +723,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
             Some(end.min(Instant::now() + Duration::from_millis(120)))
         } else if !poll_only || was_local.is_some() {
             if was_local.is_some() { song.clear(); props = true; wait = TrackWait::default(); }
-            update(watch.as_ref().map(|w| &w.s), props, &mut song, &mut wait, &tx, gen)
+            update(watch.as_ref().map(|w| &w.s), props, &mut song, &mut wait, &mut covers, &tx, gen)
         } else { None };
         // 先处理换歌和会话切换，避免把上一首歌的拖动应用到新歌。等待系统响应时不持有 NOW。
         let sought = seek.is_some();
@@ -674,6 +761,8 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>, gen: u64) {
             let rest = due.map(|d| d.saturating_duration_since(Instant::now())).or((probe || ncm).then_some(Duration::from_secs(1)));
             match if let Some(d) = rest { rx.recv_timeout(d) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break 'work,
+                // 封面完成不触发第二轮媒体属性查询，也不推迟下一次标题复查。
+                Ok(Msg::Cover(id, art)) => covers.finish(id, art, &tx, gen),
                 Ok(n) => break n,
                 Err(RecvTimeoutError::Timeout) if local_wait.is_some() => break Msg::Poll,
                 Err(RecvTimeoutError::Timeout) if due.is_some() => break Msg::Props,
@@ -735,7 +824,7 @@ fn update_local(local: crate::ncm::Local, song: &mut String, tx: &Sender<Msg>, g
 }
 
 /// 返回下一次主动检查标题的时间
-fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackWait, tx: &Sender<Msg>, gen: u64) -> Option<Instant> {
+fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackWait, covers: &mut Covers, tx: &Sender<Msg>, gen: u64) -> Option<Instant> {
     #[cfg(feature = "shot")]
     if FAKE.load(Relaxed) { return None; }
     let Some(s) = s else {
@@ -759,11 +848,20 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     let status = info.as_ref().ok().and_then(|i| i.PlaybackStatus().ok());
     // 等待期间 NOW 仍是上一首。即使只收到进度事件也要重新读标题，不能把旧标题当成恢复。
     let retry = wait.until.is_some();
-    let properties = if props || retry {
+    let timeline = s.GetTimelineProperties().ok();
+    let reset = was_playing && here > 4. && n.seek_check.is_none() && timeline.as_ref().is_some_and(|t| {
+        t.Position().ok().is_some_and(|p| p.Duration != n.raw.0 && (0.0..=2.5).contains(&(p.Duration as f64 / 1e7 - n.timeline.start)))
+    });
+    // 连续进度事件也可能恰好跨过复查时间，不能只依赖 recv_timeout。
+    let check_due = wait.check.is_some_and(|(next, _)| Instant::now() >= next);
+    let properties = if props || retry || reset || check_due || (!was_playing && status == Some(Status::Playing)) {
         s.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok())
     } else { None };
     let title = properties.as_ref().map(|p| p.Title().unwrap_or_default().to_string().trim().to_owned());
-    if let Some(end) = wait.smtc(&n, status, title.as_deref(), Instant::now()) { return Some(end); }
+    let now = Instant::now();
+    if let Some(end) = wait.smtc(&n, status, title.as_deref(), now) {
+        return Some(end.min(now + Duration::from_millis(120)));
+    }
     n.playing = status == Some(Status::Playing);
     n.video = info.as_ref().ok().and_then(|i| i.PlaybackType().ok()).and_then(|t| t.Value().ok()) == Some(windows::Media::MediaPlaybackType::Video);
     let controls = info.and_then(|i| i.Controls()).ok();
@@ -774,7 +872,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     ]);
     let advertised = controls.is_some_and(|c| c.IsPlaybackPositionEnabled().unwrap_or(false));
     let mut got_timeline = false;
-    if let Ok(t) = s.GetTimelineProperties() {
+    if let Some(t) = timeline {
         let sec = |d: windows::core::Result<windows::Foundation::TimeSpan>| d.map(|d| d.Duration as f64 / 1e7).unwrap_or(0.0);
         n.timeline = Timeline::read(sec(t.StartTime()), sec(t.EndTime()), sec(t.MinSeekTime()), sec(t.MaxSeekTime()));
         n.dur = n.timeline.duration;
@@ -799,6 +897,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
         n.pos = here;
     }
     n.at = Some(Instant::now());
+    let mut changed_track = false;
     match properties.zip(title) {
         Some((p, title)) => {
             n.title = title;
@@ -820,28 +919,17 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
                 n.old = (here > 3.0).then(|| (here, Instant::now()));
                 if !moved || n.old.is_some() && (n.pos - here).abs() < 3.0 { n.pos = 0.0; }
             }
-            // 播放器（如网易云）切歌时会分两次触发 MediaPropertiesChanged：先改歌名、稍后再换封面；
-            // 每次属性变化都核对缩略图字节哈希，变了才解码更新，没变不重复解码
-            match p.Thumbnail().ok().and_then(|t| cover_bytes(&t)) {
-                Some(b) => {
-                    let h = hash_bytes(&b);
-                    if n.cover.is_none() || h != n.cover_hash {
-                        let c = crate::tasks::image_bytes(&b, 128);
-                        if fresh || c.is_some() {
-                            n.tone = c.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
-                            n.cover = c.map(std::sync::Arc::new);
-                            n.cover_hash = if n.cover.is_some() { h } else { 0 };
-                            n.rev = next_cover_rev();
-                        }
-                    }
-                }
-                None if fresh => {
-                    n.tone = 0;
-                    n.cover = None;
-                    n.cover_hash = 0;
-                    n.rev = next_cover_rev();
-                }
-                None => {}
+            changed_track = fresh;
+            if fresh {
+                n.cover = None;
+                n.cover_hash = 0;
+                n.tone = 0;
+                n.rev = next_cover_rev();
+            }
+            if fresh || props || n.cover.is_none() && !covers.busy {
+                n.cover_request = next_cover_rev();
+                covers.pending = Some(CoverJob { id: n.cover_request, old_hash: n.cover_hash, props: p });
+                covers.start(tx);
             }
             if fresh {
                 *song = key;
@@ -859,7 +947,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
     if moved { n.check_seek(Instant::now()); }
     n.seek = n.can_seek(advertised);
     // 直播一类的应用只报「正在播放」，不报标题：拿应用名和图标顶上。放在查歌词之后，应用名不会拿去搜
-    let mut due = None;
+    let mut due = wait.recheck(now, reset, changed_track);
     if n.title.is_empty() {
         let now = Instant::now();
         match stand(n.playing, n.plain, wait.blank_for(&n.app, now)) {
@@ -870,7 +958,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, wait: &mut TrackW
                     n.rev = next_cover_rev();
                 }
             }
-            Stand::Wait(d) => due = Some(now + d),
+            Stand::Wait(d) => due = Some(due.map_or(now + d, |t| t.min(now + d))),
             Stand::Hide => {}
         }
     } else if !n.plain { wait.blank = None; }
@@ -1146,6 +1234,29 @@ mod tests {
         Now { app: "Player.exe".into(), title: "第一首".into(), playing: true, ..Default::default() }
     }
 
+    #[test]
+    fn delayed_art_never_replaces_a_more_recent_track() {
+        let mut n = Now { cover_request: 9, ..current_track() };
+        let art = || Art { hash: 4, pixels: (1, vec![0; 4]), tone: 42 };
+        assert!(!n.set_cover(8, art()));
+        assert!(n.cover.is_none());
+        assert!(n.set_cover(9, art()));
+        assert_eq!((n.tone, n.cover_hash), (42, 4));
+    }
+    #[test]
+    fn title_rechecks_have_a_deadline_and_stop_on_new_metadata() {
+        let mut w = TrackWait::default();
+        let now = Instant::now();
+        assert_eq!(w.recheck(now, false, false), None);
+        let first = w.recheck(now, true, false).unwrap();
+        assert_eq!(w.recheck(now, false, false), Some(first));
+        assert!(w.recheck(first, false, false).unwrap() > first);
+        assert_eq!(w.recheck(now + TRACK_GRACE, false, false), None);
+        w.transport("app".into(), 2, now);
+        assert_eq!(w.recheck(now, false, false), Some(first));
+        assert_eq!(w.recheck(first, false, true), None);
+        assert_eq!(w.recheck(first, false, false), None);
+    }
     #[test]
     fn track_change_keeps_one_deadline_until_the_title_returns() {
         let mut wait = TrackWait::default();

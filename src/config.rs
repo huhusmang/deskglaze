@@ -148,6 +148,7 @@ opts! {
         preview_feishu = false, preview_dingtalk = false, notify_bounce = true,
         sound_folded = false, mixer_open = false, stack_hover = true,
         recording_mode = false, live_wallpaper = false,
+        bar_float = false,
         tile = true, magnify = true, autohide = false, hide_taskbar = true, tray_host = true, own_toasts = true, previews = true, glance = true, update = true,
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, genie_min = true, genie_open = true, genie_close = true, genie_tray = true, game_mode = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_battery_green = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
@@ -162,6 +163,7 @@ opts! {
         bar_reveal_ms = 200.0, 0.0, 1000.0;
         hide_wait = 0.4, 0.0, 3.0; click_gap = 0.5, 0.0, 1.0; dock_w = 0.0, 0.0, 100.0; dock_h = 0.0, 0.0, 40.0; margin = 6.0, 0.0, 100.0;
         alpha = 0.55, 0.0, 1.0; blur = 1.0, 0.0, 1.0; bar_alpha = 0.55, 0.0, 1.0;
+        bar_float_opacity = 0.65, 0.15, 1.0;
         bar_h = 30.0, 24.0, 48.0; bar_w = 100.0, 40.0, 100.0; bar_gap = 0.0, 0.0, 20.0; bar_radius = 0.0, 0.0, 24.0;
         bar_font = 13.0, 11.0, 18.0; bar_icon = 15.0, 12.0, 22.0; tray_max = 8.0, 0.0, 16.0; toast_secs = 5.0, 2.0, 20.0;
         panel_alpha = 0.80, 0.0, 1.0; panel_radius = 0.0, 0.0, 32.0;
@@ -176,6 +178,7 @@ opts! {
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_files = 0, 4; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 6; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
         switcher_style = 0, 5; switcher_view = 0, 7; switcher_side = 0, 2;
         bar_pos = 0, 2; dock_pos = 0, 4; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; motion_style = 0, 3; font = 0, 6;
+        bar_float_full = 2, 3;
         lang = 0, crate::lang::OPTIONS.len() as u8; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 5;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4; remote_mode = 0, 3; finish = 0, 9; win_btn = 0, 2; isle_dark_scope = 0, 3; isle_shot_secs = 0, 6;
@@ -242,6 +245,17 @@ impl Opts {
     pub fn any_liquid(&self) -> bool { self.style == LIQUID || self.bar_look().0 == LIQUID || [self.panel_style, self.apps_style, self.switcher_style].contains(&(LIQUID + 1)) }
     /// 正在处理的这块屏上有没有顶栏 / Dock
     pub fn bar_on(&self) -> bool { self.bar && !self.no_bar }
+    /// 自动隐藏优先。关闭后恢复之前选择的悬浮模式。
+    pub fn floating_bar(&self) -> bool { self.bar_on() && self.bar_float && !self.bar_autohide }
+    /// 全屏策略为隐藏、照常显示、淡化并穿透。普通最大化窗口沿用悬停交互。
+    pub fn bar_in_fullscreen(&self) -> bool { self.floating_bar() && self.bar_float_full != 0 }
+    pub fn bar_passes_clicks(&self, full: bool) -> bool { full && self.floating_bar() && self.bar_float_full == 2 }
+    pub fn bar_opacity(&self, full: bool, hover: bool) -> f32 {
+        let idle = self.bar_float_opacity.clamp(0.15, 1.0);
+        if self.bar_passes_clicks(full) { idle * 0.5 }
+        else if self.floating_bar() && !hover { idle }
+        else { 1.0 }
+    }
     pub fn dock_on(&self) -> bool { self.dock && !self.no_dock }
     /// Dock 要向系统预留位置；自动隐藏和悬浮时不留，窗口最大化能占满屏幕
     pub fn dock_room(&self) -> bool { self.dock_on() && !self.autohide && !self.dock_float }
@@ -279,6 +293,7 @@ impl Opts {
     pub fn dynamic_top(&self) -> bool { self.bar_on() && !self.low() && self.bar_autohide && self.bar_hide_when == 1 }
     /// 最大化时才收起的顶栏，平时给桌面图标留位。临时唤出不挤压最大化窗口。
     pub fn top_reserve(&self, blocked: bool) -> f32 {
+        if self.floating_bar() { return 0.0; }
         if !self.bar_autohide || (self.dynamic_top() && !blocked) { self.bar_top() } else { 0.0 }
     }
 }
@@ -1574,6 +1589,30 @@ mod tests {
         assert!(!c.view_bar_opts("b").dynamic_top());
     }
 
+    #[test]
+    fn floating_bar_releases_work_area_and_keeps_hover_independent_from_fullscreen() {
+        let mut c = Config::parse("bar=1\nbar_float=1\nbar_float_opacity=0.6");
+        assert!(c.floating_bar() && c.bar_in_fullscreen());
+        assert_eq!((c.top_reserve(false), c.top_reserve(true)), (0.0, 0.0));
+        assert_eq!((c.bar_opacity(false, false), c.bar_opacity(false, true)), (0.6, 1.0));
+        assert!(!c.bar_passes_clicks(false) && c.bar_passes_clicks(true));
+        assert_eq!(c.bar_opacity(true, true), 0.3);
+        c.bar_float_full = 1;
+        assert!(c.bar_in_fullscreen() && !c.bar_passes_clicks(true));
+        assert_eq!(c.bar_opacity(true, true), 1.0);
+        c.bar_float_full = 0;
+        assert!(!c.bar_in_fullscreen());
+        let saved = Config::parse(&c.text());
+        assert!(saved.bar_float && saved.bar_float_full == 0 && saved.bar_float_opacity == 0.6);
+        c.bar_autohide = true;
+        c.bar_hide_when = 1;
+        assert!(!c.floating_bar());
+        assert_eq!(c.top_reserve(false), c.bar_total());
+        assert_eq!(c.bar_opacity(false, false), 1.0);
+        c.bar_autohide = false;
+        c.no_bar = true;
+        assert!(!c.floating_bar());
+    }
     #[test]
     fn other_top_bar_modes_keep_their_reservation() {
         let mut c = Config::default();

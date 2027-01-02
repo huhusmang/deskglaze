@@ -937,8 +937,8 @@ pub fn wake(hwnd: isize, uid: u32) -> bool {
     let Some(icon) = icon else { return false };
     let mut p = POINT::default();
     unsafe { let _ = GetCursorPos(&mut p); }
-    click(&icon, 0, Phase::Down, p.x, p.y);
-    click(&icon, 0, Phase::Up, p.x, p.y);
+    click(&icon, 0, Phase::Down, (p.x, p.y), None);
+    click(&icon, 0, Phase::Up, (p.x, p.y), None);
     true
 }
 /// 写回绘制后的位置
@@ -2239,11 +2239,12 @@ fn msgs(btn: u8, p: Phase, version: u32) -> Vec<u32> {
     v
 }
 /// 把点击交给应用，协议与系统任务栏一致。btn：0 左键 1 右键 2 中键
-pub fn click(i: &Icon, btn: u8, p: Phase, x: i32, y: i32) {
+pub fn click(i: &Icon, btn: u8, p: Phase, (x, y): (i32, i32), anchor: Option<crate::flyout::Anchor>) {
     let pid = crate::taskbar::pid_of(HWND(i.hwnd as _));
+    if pid == 0 || i.seat.pid != 0 && i.seat.pid != pid { return; }
     unsafe { let _ = AllowSetForegroundWindow(pid); }
     // 有的应用按下就弹，有的松开才弹
-    if btn < 2 { crate::flyout::watch(pid, (btn == 1).then_some((x, y)), p == Phase::Up); }
+    if btn < 2 { crate::flyout::watch(pid, (btn == 1).then_some((x, y)), p == Phase::Up, anchor); }
     tell(i, &msgs(btn, p, i.callback_version()), x, y);
 }
 /// 鼠标在图标上：移动、停留、离开。新消息浮窗靠它弹出和收起

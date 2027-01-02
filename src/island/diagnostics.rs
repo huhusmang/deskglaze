@@ -88,6 +88,72 @@ pub fn click_alert(a: &mut App, action: Do) {
     }
 }
 
+/// 离屏核对剪贴板筛选、原始序号与确认操作。仅使用内存中的合成数据，不点复制按钮。
+pub fn clip_filters(a: &mut App, step: usize) {
+    let hit = |a: &App, d: Do| a.island.as_ref().unwrap().hits.iter().find(|h| h.1 == d)
+        .unwrap_or_else(|| panic!("missing clipboard control {d:?}")).0;
+    let click = |a: &mut App, d| {
+        let q = hit(a, d);
+        let x = ((q.x + q.w/2.) * a.scale).round() as i32;
+        let y = ((q.y + q.h/2.) * a.scale).round() as i32;
+        let i = a.island.as_ref().unwrap();
+        assert_eq!(i.hit(i.surf.to_logical(x, y)), Some(d));
+        a.island_down(0, x, y);
+        a.island_up(0, x, y);
+    };
+    match step {
+        0 => {
+            assert!(a.hist_files_on(), "启用官方灵动岛的 hist 和 hist_files 选项");
+            a.reset_clip_filter();
+            a.isle.keep = true;
+            a.isle.clips = ["月度报告", "报告附件", "#3165FF", "项目周会", "https://example.com", "备忘"]
+                .map(|s| Clip::new(s.into())).into();
+            a.isle.clips[0].pin = true;
+            a.isle.clips.insert(2, Clip::from_files(vec![r"C:\demo\合同.pdf".into(), r"C:\demo\报价.xlsx".into()], 10));
+            a.open_island_clips();
+        }
+        1 => {
+            assert_eq!(a.isle.clip_page(), (vec![0,1,2,3,4,5], 0, 2));
+            assert!(hit(a, Do::ClipSearch).y < hit(a, Do::Clip(0)).y);
+            click(a, Do::ClipFilter(3));
+        }
+        2 => {
+            assert_eq!(a.isle.clip_page().0, vec![2]);
+            assert!(hit(a, Do::Clip(2)).w > 0.);
+            click(a, Do::ClipFilter(0));
+        }
+        3 => {
+            click(a, Do::ClipSearch);
+            assert!(a.isle.clip_filter.editing());
+            for unit in "报告".encode_utf16() { a.clip_search_char(unit); }
+        }
+        4 => {
+            assert_eq!(a.isle.clip_page().0, vec![0,1]);
+            assert_eq!(a.isle.rendered_clips.unwrap().count, 2);
+            click(a, Do::ClipAsk);
+            assert_eq!(a.isle.clips.len(), 7);
+        }
+        5 => {
+            let armed = a.isle.clip_filter.confirm.expect("清除按钮应进入确认状态");
+            // 七条历史匹配两条，结果只有一页，两个方向的越界翻页均不应取消确认。
+            a.isle_do(Do::Leaf(3));
+            a.isle_do(Do::Leaf(-1));
+            assert_eq!(a.isle.clip_filter.confirm, Some(armed));
+            assert_eq!(a.isle.leaf, 0);
+            click(a, Do::ClipConfirm);
+            assert_eq!(a.isle.clips.len(), 6);
+            assert_eq!(a.isle.clip_page().0, vec![0]);
+            assert!(a.isle.clips[0].pin);
+        }
+        6 => {
+            assert_eq!(a.isle.rendered_clips.unwrap().count, 1);
+            click(a, Do::ClipReset);
+            assert_eq!(a.isle.clip_page().0.len(), 6);
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// 拿掉真实音频端点，模拟插件换帧和鼠标移出轨道，检查拖动不会中断。
 pub fn volume_drag(a: &mut App) {
     let i = a.island.as_ref().unwrap();

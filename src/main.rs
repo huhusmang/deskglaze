@@ -12,6 +12,7 @@ mod autostart;
 mod backup;
 mod bar;
 mod beat;
+mod brightness;
 mod canvas;
 mod raster;
 mod caldav;
@@ -310,6 +311,10 @@ unsafe extern "system" fn surf_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 emit(Ev::AltTabUp(0));
             }
             return DefWindowProcW(h, m, wp, lp);
+        }
+        // 搜索剪贴板时岛会显式取得焦点。Alt+F4 结束输入，保留可复用的岛窗口。
+        WM_CLOSE if APP.with(|a| a.try_borrow().is_ok_and(|app| app.as_ref().is_some_and(|a| a.is_isle(id)))) => {
+            emit(Ev::Key(id, VK_ESCAPE.0));
         }
         WM_CLOSE if id == switcher::HWND_NOW.load(std::sync::atomic::Ordering::SeqCst) => {
             emit(Ev::AltTabCancel(0));

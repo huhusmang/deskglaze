@@ -86,7 +86,7 @@ pub enum Act {
     DockWake(String, isize, u32),
     None, InputFocus, Launch(String, String), Keys(Vec<VIRTUAL_KEY>), Activate(isize), CloseWin(isize), CloseAll(Vec<isize>), /** 结束任务：(名称, 进程) */ End(String, Vec<crate::end::Proc>), Min(isize), Zoom(isize), MinAll(Vec<isize>),
     Divider(String), Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
-    EmptyBin, Vol, Mute, SoundFold, Mixer, AppVol(String), AppMute(String, bool), Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Bluetooth(crate::bluetooth::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String, u32), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
+    EmptyBin, Vol, Mute, SoundFold, Mixer, AppVol(String), AppMute(String, bool), Bright(Option<crate::brightness::Target>), Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Bluetooth(crate::bluetooth::Do), Dark, Output(String), Media(u8), /** 预览卡片上的媒体控制：(窗口句柄, 0 上一首 1 播放暂停 2 下一首) */ PreviewMedia(isize, u8), NoteOpen(u32, String, u32), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     /** 日历里选了哪一天（1970-01-01 起的天数） */ CalDay(i64),
     /** 日历数据源：动作（0 保存、1 同步、2 删除、3 添加 CalDAV、4 添加 ICS、5 开关、6 编辑、7 收起），来源 id */ CalSource(u8, String),
     App(String), PinApp(String, String), AppsTab(u8), Star(String), StarExpand, WindowRule(String), SetWindowRule(String, u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
@@ -434,6 +434,8 @@ pub enum Grip { Main(f32), Mixer(f32) }
 pub struct Popup {
     /// 只挂在图层菜单根窗口上，选中子菜单动作、替换或销毁整棵菜单时自动停止。
     pub(crate) layer_watch: Option<Box<crate::quiet::MenuWatch>>,
+    /// 浮动搜索框首次显示前只记住周围的明暗，输入和调整高度时不再从屏幕读回。
+    search_light: Option<bool>,
     row_heights: std::cell::RefCell<Vec<f32>>,
     pub note_rects: std::cell::RefCell<Vec<(u32, R)>>,
     pub departures: Vec<crate::center::NoteExit>,
@@ -599,7 +601,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { layer_watch: None, row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], switcher_text: Default::default(), preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { layer_watch: None, search_light: None, row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], switcher_text: Default::default(), preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -1162,8 +1164,12 @@ impl App {
             if !matches!(kind, Kind::Apps | Kind::LaunchSettings(_)) { unsafe { let _ = windows::Win32::UI::Input::Ime::ImmAssociateContextEx(h, Default::default(), 0); } }
             let mut p = Popup::new(kind, surf, at);
             if matches!(p.kind, Kind::Apps) { p.category = self.category_next.take(); }
-            if matches!(p.kind, Kind::Control) && self.cfg.mixer_open && self.cfg.ctl_on("sound") {
-                p.mixer = Some(crate::mixer::Mixer::open(self.ctl));
+            if matches!(p.kind, Kind::Control) {
+                self.info_async();
+                if self.cfg.ctl_on("bright") { crate::brightness::refresh(self.ctl); }
+                if self.cfg.mixer_open && self.cfg.ctl_on("sound") {
+                    p.mixer = Some(crate::mixer::Mixer::open(self.ctl));
+                }
             }
             p.quiet = quiet;
             p.layer_watch = source.map(|owner| Box::new(crate::quiet::MenuWatch::new(self.ctl, h, owner)));
@@ -1260,7 +1266,15 @@ impl App {
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
         let was_menu = matches!(p.kind, Kind::Menu(_));
-        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); self.panel_forget(); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
+        if let Kind::Panel(id) = &p.kind {
+            self.plugins.hide(id);
+            // 快捷键唤起的隐藏插件可能没有自己的定时器，关闭后重新核对运行需求。
+            self.timer(T_PLUG, 16);
+            self.untimer(T_PANEL);
+            self.panel_forget();
+            let isle = self.live_pics();
+            self.icons.drop_pics(self.prefs.is_some(), &isle);
+        }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
         let to = if matches!(p.kind, Kind::Switcher) && tasks::is_window(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() {
@@ -1298,7 +1312,6 @@ impl App {
     }
 
     pub fn open_control(&mut self, at: At) {
-        self.info_async();
         self.toggle(Kind::Control, at);
         // 打开期间占用率每秒更新
         if self.cfg.ctl_on("stats") && matches!(self.pop, Some(Popup { kind: Kind::Control, .. })) { crate::monitor::start(self.ctl, false); }
@@ -1893,6 +1906,21 @@ impl App {
         let rad = self.pop_rad(&p.kind);
         let plate = if full { R::new(0.0, 0.0, fw, fh) } else { R::new(M, M, w, h) };
         let mut look = self.pop_look(&p.kind);
+        let floating = matches!(p.at, At::Spot) && matches!(p.kind, Kind::Panel(_));
+        let search_edge = if spot || floating {
+            let light = *p.search_light.get_or_insert_with(|| {
+                let pad = (M * s).round() as i32;
+                let spans = [(dst_x + pad, dst_x + dst_w - pad)];
+                let sample_y = if p.surf.shown.get() { dst_y } else { dst_y + dst_h / 2 };
+                crate::wall::row_spans(sample_y, &spans).map_or(!self.g.dark, |c| {
+                    crate::wall::lum((c & 255) as f32, (c >> 8 & 255) as f32, (c >> 16) as f32) >= 140.
+                })
+            });
+            // 浮动插件拿到第一帧内容才知道有没有实时输入框。
+            let live = matches!(&p.kind, Kind::Panel(id) if self.plugins.list.iter().find(|q| q.id == *id)
+                .is_some_and(|q| q.els().iter().any(|e| e.tag == crate::panel::Tag::Input && e.live)));
+            (spot || live).then(|| crate::seek::search_contrast(self.g.dark, light, &mut look.1))
+        } else { None };
         // 铺满时没有边缘，液态玻璃的亮边和折射没有意义。局部重画也要保持相同材质。
         if full && look.0 == crate::config::LIQUID { look.0 = crate::config::FROST; }
         if let Some(parts) = fast_parts {
@@ -1931,6 +1959,7 @@ impl App {
             let was = g.finish.get();
             if matches!(p.kind, Kind::Settings) { g.finish.set(0); }
             g.plate(plate, rad, look);
+            if let Some(edge) = search_edge { g.stroke(plate.inset(-0.5), rad + 0.5, edge, 1.0); }
             g.finish.set(was);
         };
         let defer_show = matches!(p.kind, Kind::Switcher) && !p.surf.shown.get() && !cfg!(feature = "shot");
@@ -2467,11 +2496,34 @@ impl App {
                 66.0
             }
             "bright" => {
-                let Some(b) = inf.bright else { return 0.0 };
-                g.fill(R { h: 62.0, ..r }, g.soft(14.0), g.card());
-                g.text(t!("control.display"), R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
-                slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright);
-                70.0
+                let (external, probing) = crate::brightness::snapshot();
+                if inf.bright.is_none() && external.is_empty() {
+                    let card = R { h: 52.0, ..r };
+                    g.fill(card, g.soft(14.0), g.card());
+                    p.hover(g, card, g.soft(14.0), card.has(mx, my));
+                    g.text(t!("ctl.bright"), R::new(r.x + 14.0, y + 6.0, cw - 40.0, 18.0), 12.0, true, Al::L, g.fg());
+                    let status = if probing { t!("panel.loading") } else { t!("control.bright.none") };
+                    g.text(status, R::new(r.x + 14.0, y + 26.0, cw - 40.0, 18.0), 11.0, false, Al::L, g.fg2());
+                    g.glyph(0xE76C, R::new(r.x + cw - 22.0, y, 14.0, card.h), 9.0, g.fg2());
+                    hits.push((card, l("ms-settings:display")));
+                    return 60.0;
+                }
+                let mut dy = 0.0;
+                let mut row = |title: &str, v: f32, target| {
+                    let y = y + dy;
+                    g.fill(R { y, h: 62.0, ..r }, g.soft(14.0), g.card());
+                    let title = radio_label(title, |s| g.width(s, 12.0, true) <= cw - 80.0);
+                    g.text(&title, R::new(r.x + 14.0, y + 6.0, cw - 80.0, 18.0), 12.0, true, Al::L, g.fg());
+                    g.text(&format!("{:.0}%", v * 100.0), R::new(r.x + cw - 62.0, y + 6.0, 48.0, 18.0), 11.5, false, Al::R, g.fg2());
+                    slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, 0xE706, Act::Bright(target));
+                    dy += 70.0;
+                };
+                if let Some(v) = inf.bright { row(t!("control.bright.internal"), v, None); }
+                for (i, d) in external.iter().enumerate() {
+                    let name = if d.name.is_empty() { t!("control.display") } else { &d.name };
+                    row(&format!("{} · {name}", i + 1), d.level, Some(d.target));
+                }
+                dy
             }
             "battery" => {
                 let h = self.battery_card(g, r);
@@ -2968,7 +3020,7 @@ impl App {
                             }
                         }
                     }
-                } else if b == 0 && matches!(a, Act::Vol | Act::AppVol(_) | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_)) {
+                } else if b == 0 && matches!(a, Act::Vol | Act::AppVol(_) | Act::Bright(_) | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_)) {
                     let mut c = POINT::default();
                     unsafe { let _ = GetCursorPos(&mut c); }
                     p.grab = (c.x - p.surf.x, c.y - p.surf.y);
@@ -3179,7 +3231,8 @@ impl App {
                 if let Some(x) = &self.audio { x.set(v); }
                 self.st.vol = Some((v, false));
             }
-            Act::Bright => {
+            Act::Bright(Some(target)) => crate::brightness::change(self.ctl, *target, v),
+            Act::Bright(None) => {
                 sys::set_brightness(v);
                 if let Some(i) = app::INFO.lock().unwrap().as_mut() { i.bright = Some(v); }
             }
@@ -3468,6 +3521,9 @@ impl App {
                     return;
                 }
                 let q = self.pop.as_ref().map(|p| p.query.clone()).unwrap_or_default();
+                if self.view() == 6 {
+                    if let Some(a) = self.plugins.seek.answer_action() { return self.run(a); }
+                }
                 if let Some(t) = self.apps_first(&q) { return self.run(Act::App(t)); }
                 // 没有应用，只有插件的结果
                 let act = self.apps_geo.borrow().nav.first().map(|n| n.act.clone()).filter(|_| !q.trim().is_empty());
@@ -3582,7 +3638,7 @@ impl App {
     pub fn run(&mut self, a: Act) {
         // 留在面板内的操作
         match &a {
-            Act::Vol | Act::AppVol(_) | Act::Bright | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
+            Act::Vol | Act::AppVol(_) | Act::Bright(_) | Act::CtlSlide(_) | Act::Slide(_) | Act::PlugSlide(_) | Act::UiSlide(_) | Act::PlugGrip(_) | Act::ModGrip(_) | Act::WinMove | Act::WinSize(_) | Act::None => return,
             Act::Guide(_) | Act::ResetOption(_) => return self.setting(a),
             Act::Donors(_) => return self.setting(a),
             Act::Bug(k) => { crate::feedback::act(*k, &self.cfg); return self.draw_pop(); }

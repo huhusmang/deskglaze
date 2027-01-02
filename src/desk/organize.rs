@@ -65,6 +65,17 @@ pub fn organize(undo: bool) -> Result<(), &'static str> {
     result
 }
 
+/// Explorer 可能接受了批量调用，却没有挪动图标。仅在原布局完整保留时整批重试一次，
+/// 布局有意外变化就停止，不用旧坐标覆盖新文件或刚刚拖动的图标。
+fn place_checked(before: &Icons, target: &Icons, mut place: impl FnMut(bool) -> Result<Icons, &'static str>) -> Result<(), &'static str> {
+    for retry in [false, true] {
+        let actual = place(retry)?;
+        if actual == *target { return Ok(()); }
+        if actual != *before { return Err("desk.busy"); }
+    }
+    Err("desk.failed")
+}
+
 fn apply(undo: bool) -> Result<(), &'static str> {
     let pending = || MEMO.lock().unwrap().as_ref().is_some_and(|m| !m.done);
     if pending() { return Err("desk.busy"); }
@@ -94,7 +105,20 @@ fn apply(undo: bool) -> Result<(), &'static str> {
     let flags = unsafe { d.view.GetCurrentFolderFlags() }.map_err(|_| "desk.failed")?;
     if flags & FWF_AUTOARRANGE.0 as u32 != 0 { return Err("desk.auto"); }
     if pending() { return Err("desk.busy"); }
-    d.position(&moves).map_err(|_| "desk.failed")?;
+    place_checked(&now, &to, |retry| {
+        if retry {
+            let flags = unsafe { d.view.GetCurrentFolderFlags() }.map_err(|_| "desk.failed")?;
+            if flags & FWF_AUTOARRANGE.0 as u32 != 0 { return Err("desk.auto"); }
+            if pending() || screens != monitors() { return Err("desk.busy"); }
+        }
+        // 位置是置换，逐个写入可能重叠。Explorer 也可能异步提交，先等一帧再核对。
+        d.position(&moves).map_err(|_| "desk.failed")?;
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        let actual = d.icons().map_err(|_| "desk.failed")?;
+        let count = unsafe { d.view.ItemCount(SVGIO_ALLVIEW) }.map_err(|_| "desk.failed")?;
+        if count as usize != actual.len() || screens != monitors() { return Err("desk.busy"); }
+        Ok(actual)
+    })?;
     *LAST.lock().unwrap() = (!undo).then_some(Undo { screens, before: now, after: to });
     Ok(())
 }
@@ -104,6 +128,22 @@ mod tests {
     use super::*;
     fn screen(left: i32) -> Screen {
         (left.to_string(), RECT { left, right: left + 800, top: 0, bottom: 600 }, 1.0)
+    }
+    #[test]
+    fn desktop_sort_verifies_positions_before_recording_undo() {
+        let before = Icons::from([("a".into(), (0, 0)), ("b".into(), (0, 80))]);
+        let to = Icons::from([("a".into(), (0, 80)), ("b".into(), (0, 0))]);
+        let mut calls = vec![];
+        assert_eq!(place_checked(&before, &to, |retry| {
+            calls.push(retry);
+            Ok(if retry { to.clone() } else { before.clone() })
+        }), Ok(()));
+        assert_eq!(calls, [false, true]);
+        assert_eq!(place_checked(&before, &to, |_| Ok(before.clone())), Err("desk.failed"));
+        assert_eq!(place_checked(&before, &to, |retry| {
+            assert!(!retry);
+            Ok(Icons::from([("new".into(), (0, 80))]))
+        }), Err("desk.busy"));
     }
     #[test]
     fn file_types_follow_shell_attributes() {

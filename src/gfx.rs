@@ -3153,6 +3153,7 @@ impl Surface {
             let (b, at, size, from) = (self.blend(alpha), self.pos(), SIZE { cx: self.w, cy: self.h }, POINT::default());
             let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: if part.is_some() { &px } else { std::ptr::null() }, ..Default::default() };
             if !UpdateLayeredWindowIndirect(self.hwnd, &u).as_bool() { return false; }
+            #[cfg(feature = "shot")] crate::shot::observe_alpha(self.hwnd, b.SourceConstantAlpha);
             if let Some(a) = self.acrylic.as_ref().filter(|a| a.lifted.get()) { a.clear(); }
             #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }
         }

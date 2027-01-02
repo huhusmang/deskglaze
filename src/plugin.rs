@@ -442,6 +442,8 @@ pub struct Plugin {
     pub panel: String,
     /// 自定义面板是否居中上方悬浮显示（Spotlight 样式）
     pub panel_float: bool,
+    /// 快捷键也能单独打开面板，不能用顶栏的可见性判断它是否仍在使用。
+    panel_open: bool,
     pub width: f32,
     /// 清单里 ui= 写的面板（含变量）、算好变量的、脚本输出的
     ui_t: Vec<El>,
@@ -786,7 +788,7 @@ impl Plugin {
     fn keep(&mut self, o: &mut Plugin) {
         macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
         self.ext.keep(&mut o.ext);
-        same!(on bar bar_icon_from_manifest sub menu ctl ui ui_rev raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next field_opts);
+        same!(on panel_open bar bar_icon_from_manifest sub menu ctl ui ui_rev raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next field_opts);
         if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     pub(crate) fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
@@ -945,7 +947,7 @@ impl Plugin {
     /// 有地方显示才运行：顶栏有「插件」模块，或者能上灵动岛
     /// 要看到多细：0 只有大块，1 每个图标、每一块，2 连名字
     fn detail(&self) -> usize { if self.api < 8 { 0 } else if self.may("window") { 2 } else { 1 } }
-    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.ext.commands().next().is_some() || self.ext.background || self.has_dock() || self.search || self.may("layer") || self.shape.is_some() || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
+    fn wanted(&self, bar: bool, isle: bool) -> bool { bar || self.panel_open || self.ext.commands().next().is_some() || self.ext.background || self.has_dock() || self.search || self.may("layer") || self.shape.is_some() || self.place != Place::Bar || isle && self.joins() && self.isle_ok }
     /// 离 wake 还有多少毫秒
     fn due(&self, now: u64) -> Option<u64> {
         let gap = self.woke.map_or(0, |t| WAKE_GAP.saturating_sub(t.elapsed()).as_millis() as u64);
@@ -1421,6 +1423,7 @@ impl Host {
             }
             self.live.forget_sets(&p.id);
             n.on = p.on;
+            n.panel_open = p.panel_open;
             n.reset();
             *p = n;
         }
@@ -1437,6 +1440,7 @@ impl Host {
                 self.live.forget_sets(&p.id);
                 self.sets_out.retain(|s| s.0 != p.id);
                 p.on = want;
+                if !want { p.panel_open = false; }
                 p.reset();
             }
         }
@@ -1619,6 +1623,7 @@ impl Host {
     }
     /// 面板关上了
     pub fn hide(&mut self, id: &str) {
+        if let Some(p) = self.list.iter_mut().find(|p| p.id == id) { p.panel_open = false; }
         crate::raster::close_panel(id);
         self.live.event(id, "hide", "{}");
     }
@@ -1627,6 +1632,7 @@ impl Host {
     }
     /// 面板打开了：内容超过一分钟没更新就重新运行
     pub fn show(&mut self, id: &str) {
+        if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && p.panel == "custom") { p.panel_open = true; }
         self.live.event(id, "show", "{}");
         if let Some(p) = self.list.iter_mut().find(|p| p.id == id && p.on && !p.slot_bad && !p.is_slot() && !p.run.is_empty() && !p.busy) {
             if p.ran.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) { p.fails = 0; p.next = Some(Instant::now()); }
@@ -1692,7 +1698,7 @@ impl Host {
             }
         }
         let provider = &self.active_provider;
-        // 顶栏没放「插件」模块时，顶栏类插件不运行；还要上灵动岛的照常；插槽插件仅在顶栏与托盘接管同时开启时执行一次性 run=
+        // 顶栏没有「插件」模块时也要保留当前面板。托盘插槽仍由顶栏和托盘接管共同控制。
         for p in self.list.iter_mut().filter(|p| p.active_for(provider.as_deref()) && p.runnable(bar, tray, isle)) {
             // 脚本自己约的时间不能提前，也不受省电模式影响；正忙着就等这次的输出，它会给出新的时间
             let wake = !p.busy && p.due(now) == Some(0);
@@ -1716,7 +1722,12 @@ impl Host {
                 if p.is_provider() { self.island_snapshot.clear(); self.island_pending = None; changed[2]=true; p.bar.text=crate::media::get(|n|n.name()).unwrap_or_default(); }
                 p.ext.quiet=self.quiet;
                 self.born.push(p.id.clone());
-                if let Err(e) = self.live.launch(p.share_layers(), ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
+                if let Err(e) = self.live.launch(p.share_layers(), ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) {
+                    p.fails = 3; p.err = e; changed[p.place as usize] = true;
+                } else if p.panel_open {
+                    // 通过快捷键冷启动时，show 早于 JS 进程创建，补发给本次载入的脚本。
+                    self.live.event(&p.id, "show", "{}");
+                }
                 continue;
             }
             if !timed && !wake { continue; }
@@ -1924,6 +1935,25 @@ pub(crate) fn test_plugin(id: &str, src: &str) -> Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shortcut_keeps_only_the_open_panel_running_when_bar_plugins_are_hidden() {
+        let mut h = Host::default();
+        let src = "place=bar\npanel=custom\npanel_float=center\njs=main.js";
+        h.list.extend([test_plugin("files", src), test_plugin("other", src)]);
+        let running = |h: &Host| h.list.iter().map(|p| p.on && p.runnable(false, false, false)).collect::<Vec<_>>();
+        assert_eq!(running(&h), [false, false]);
+        h.show("files");
+        assert_eq!(running(&h), [true, false]);
+        // 修改面板设置重新解析清单时，快捷键打开的面板仍然可用。
+        h.set(&[("files".into(), ":sound".into(), "0".into())]);
+        assert!(h.list[0].ext.muted);
+        assert_eq!(running(&h), [true, false]);
+        h.hide("files");
+        assert_eq!(running(&h), [false, false]);
+        h.sync(&[], false);
+        h.show("files");
+        assert!(!h.list[0].panel_open);
+    }
     #[test]
     fn net_room_follows_recent_speed() {
         let (mut r, t) = (Room::default(), Instant::now());

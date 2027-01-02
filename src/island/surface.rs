@@ -45,7 +45,13 @@ fn clip_two_lines(s: &str) -> Vec<String> {
 
 // 同前缀的长文本、同尺寸的图片也必须触发新帧。ID 只在有剪贴板权限的当前页发送。
 fn clip_item(c: &Clip, k: usize, smart: bool) -> Value {
-    if let Some(img) = &c.image {
+    if !c.files.is_empty() {
+        // Only display names are exported. Paths and the replay payload stay in the host.
+        let name = short(&base_name(&c.files[0]));
+        let more = if c.files.len() > 1 { format!("+{}", c.files.len()-1) } else { String::new() };
+        json!({"index":k,"id":c.id,"files":c.files.len(),"image":false,"text":name,
+            "lines":[name,more],"pinned":c.pin,"transform":false})
+    } else if let Some(img) = &c.image {
         let dim = format!("{} × {}", img.w, img.h);
         let label = t!("island.image");
         json!({
@@ -141,10 +147,13 @@ impl App {
             A::Privacy if p.may("devices")=>json!({"mic":s.mic,"camera":s.cam,"muted":s.hush}),
             A::Weather if self.isle_opt("forecast") == 1 => crate::weather::details(self.isle_option("city")),
             A::Clips if p.may("clipboard")=>{
-                let (range,at,total)=smart::leaf(s.clips.len(),CLIP_PAGE,s.leaf);
+                let (range,at,total)=s.clip_page();
                 let smart=self.cfg.val(plugin::ISLE_PREFS,plugin::ISLE_SMART)!=Some("0");
-                let items = range.map(|k| clip_item(&s.clips[k], k, smart)).collect::<Vec<_>>();
-                json!({"items":items,"at":at,"total":total,"winv":s.win_v_mode})
+                let items = range.into_iter().map(|k| clip_item(&s.clips[k], k, smart)).collect::<Vec<_>>();
+                json!({"items":items,"at":at,"total":total,"winv":s.win_v_mode,
+                    "filter":s.clip_filter.category,"hasQuery":!s.clip_filter.query.is_empty(),
+                    "editing":s.clip_filter.editing(),"filesEnabled":self.hist_files_on(),
+                    "confirmClear":s.clip_filter.confirm.is_some(),"canClear":s.can_clear_matching()})
             }
             A::Shelf if p.may("files")=>{
                 let (range,at,total)=smart::leaf(s.shelf.len(),SHELF_PAGE,s.leaf);
@@ -239,14 +248,23 @@ impl Isle {
             (A::Drop, "drop") if k < 2 && p.may("files") && (k == 0 || p.may("clipboard")) => {
                 Do::Put(k == 1)
             }
+            (A::Clips, "find") if b == "find" && p.may("clipboard") => Do::ClipSearch,
+            (A::Clips, "reset") if b == "reset" && p.may("clipboard") => Do::ClipReset,
+            (A::Clips, "filter") if k <= 4 && p.may("clipboard") && (k != 3 || p.may("files")) => Do::ClipFilter(k as u8),
+            (A::Clips, "askclear") if b == "askclear" && p.may("clipboard") => Do::ClipAsk,
+            (A::Clips, "confirmclear") if b == "confirmclear" && p.may("clipboard") && s.clip_filter.confirm.is_some() => Do::ClipConfirm,
             (A::Clips, "clear") if p.may("clipboard") => Do::ClearClips,
-            (A::Clips, _) if p.may("clipboard") && k < s.clips.len() => match key {
-                "copy" => Do::Clip(k),
-                "pin" => Do::ClipPin(k),
-                "remove" => Do::ClipDel(k),
-                "transform" => Do::ClipDo(k),
-                _ => return None,
-            },
+            (A::Clips, _) if p.may("clipboard") && b.contains('.') => {
+                let clip = s.page_clip(k)?;
+                if !clip.files.is_empty() && !p.may("files") { return None; }
+                match key {
+                    "copy" => Do::Clip(k),
+                    "pin" => Do::ClipPin(k),
+                    "remove" => Do::ClipDel(k),
+                    "transform" if clip.files.is_empty() && clip.image.is_none() => Do::ClipDo(k),
+                    _ => return None,
+                }
+            }
             (A::Notes, _) if p.may("notifications") => {
                 if p.ext.island.as_ref()?.option("note_actions") == Some("1") {
                     match key {
@@ -393,7 +411,7 @@ mod tests {
         assert_eq!(a_item["id"], a.id);
 
         let mut frames = std::collections::VecDeque::new();
-        let page = |rev, id| ClipPageSnapshot { rev, ids: [id, 0, 0, 0, 0, 0], count: 1 };
+        let page = |rev, id| ClipPageSnapshot::sample(rev, &[id]);
         push_clip_snapshot(&mut frames, page(10, a.id));
         push_clip_snapshot(&mut frames, page(10, b.id));
         push_clip_snapshot(&mut frames, page(11, b.id));
@@ -426,6 +444,60 @@ mod tests {
         assert_eq!((next.at, next.alpha()), (0.8, 1.));
         fading.left = Some(Instant::now() - std::time::Duration::from_secs(1));
         assert!(SeekHover::update(track, None, Some(fading), false).is_none());
+    }
+
+    #[test]
+    fn clipboard_buttons_reject_hidden_slots_and_stale_ids() {
+        let p = plugin::test_plugin("host", "api=11\nprovides=island-host\njs=main.js\nopt_scene=1\npermissions=island,clipboard");
+        let mut s = Isle::default();
+        let mut acts = vec![];
+        s.clips = (0..15).map(|i| Clip::new(format!("item {i}"))).collect();
+        for i in (0..15).step_by(2) { s.clips[i].pin = true; }
+        s.clip_filter.category = 4;
+        s.leaf = 1;
+        s.remember_clip_page(1);
+        for action in ["copy.0", "pin.1", "remove.10", "transform.13", "copy.15"] {
+            assert!(s.bind(&p, A::Clips, action, &mut acts).is_none());
+        }
+        assert_eq!(s.bind(&p, A::Clips, "copy.12", &mut acts), Some(Do::Clip(12)));
+        assert_eq!(s.bind(&p, A::Clips, "pin.14", &mut acts), Some(Do::ClipPin(14)));
+        s.clips.swap(12, 14);
+        assert!(s.bind(&p, A::Clips, "remove.12", &mut acts).is_none());
+        s.clips.swap(12, 14);
+        s.clips[12] = Clip::new("new item occupying the old slot".into());
+        assert!(s.bind(&p, A::Clips, "remove.12", &mut acts).is_none());
+        s.clip_filter.category = 0;
+        s.clip_filter.query = "occupying".into();
+        s.remember_clip_page(2);
+        assert_eq!(s.bind(&p, A::Clips, "copy.12", &mut acts), Some(Do::Clip(12)));
+        assert!(s.bind(&p, A::Clips, "copy.14", &mut acts).is_none());
+    }
+
+    #[test]
+    fn file_projection_never_exposes_paths_and_confirm_requires_request() {
+        let mut s = Isle::default();
+        s.clips.push(Clip::from_files(vec!["C:/private/demo.txt".into(), r"D:\inbox\second.txt".into()], 1));
+        s.remember_clip_page(1);
+        let item = clip_item(&s.clips[0], 0, true);
+        assert_eq!(item["text"], "demo.txt");
+        assert_eq!(item["files"], 2);
+        for private in ["private", "inbox", "second.txt"] { assert!(!item.to_string().contains(private)); }
+        let plugin = |perms| plugin::test_plugin("host", &format!(
+            "api=11\nprovides=island-host\njs=main.js\nopt_scene=1\npermissions={perms}"));
+        let mut acts = vec![];
+        let no_files = plugin("island,clipboard");
+        assert!(s.bind(&no_files, A::Clips, "copy.0", &mut acts).is_none());
+        let all = plugin("island,clipboard,files");
+        assert_eq!(s.bind(&all, A::Clips, "copy.0", &mut acts), Some(Do::Clip(0)));
+        assert_eq!(s.bind(&all, A::Clips, "filter.3", &mut acts), Some(Do::ClipFilter(3)));
+        assert_eq!(s.bind(&all, A::Clips, "find", &mut acts), Some(Do::ClipSearch));
+        for invalid in ["filter.5", "confirmclear", "find.0", "reset.0"] {
+            assert!(s.bind(&all, A::Clips, invalid, &mut acts).is_none());
+        }
+        s.clip_filter.confirm = Some(Instant::now());
+        assert_eq!(s.bind(&all, A::Clips, "confirmclear", &mut acts), Some(Do::ClipConfirm));
+        assert!(s.bind(&plugin("island,files"), A::Clips, "find", &mut acts).is_none());
+        assert!(s.bind(&all, A::Tools, "confirmclear", &mut acts).is_none());
     }
 
     #[test]

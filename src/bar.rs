@@ -102,6 +102,8 @@ pub struct BarFit {
 pub struct Bar {
     pub slot: crate::slots::Slot,
     pub surf: Surface,
+    /// 真全屏时可放行所有鼠标输入，退出后恢复这块屏原有的交互。
+    passing: bool,
     pub sensor: Surface,
     pub(crate) edge: Option<edge::Edge>,
     pub hits: Vec<(R, Hit)>,
@@ -164,7 +166,7 @@ impl Bar {
         let (surf, sensor) = (Surface::new(g, SURF_CLASS, false, scale)?, Surface::bare(SURF_CLASS, false, scale)?);
         for s in [&surf, &sensor] { crate::drop::watch(s.hwnd, crate::drop::Accept::Hover); }
         Ok(Bar {
-            edge: None,
+            edge: None, passing: false,
             slot: Default::default(),
             surf, sensor, hits: vec![], overflow: Default::default(), plugin_zones: Default::default(), plugin_drag: None, hover: None, eq: None, sweep: Default::default(), over: None, tone: 0, back: 0, fit: None, ink: 0, minute: 99, hold: None, carry: None, go: Default::default(), tasks: vec![], flow: false, departures: Default::default(), laid: None, last_wide_draw: None, #[cfg(feature = "shot")] patched: None, on_tray: None, plate: false, isle_slot: (0., 0.), mouse: false, hide: 0.0, dirty: false, blocked: false, span: (0, 0), last: std::time::Instant::now(), tray: Default::default(), tray_slots: Default::default(),
         })
@@ -623,13 +625,30 @@ impl App {
         }
     }
 
+    /// 切换全屏窗口时只越过该窗口，不盖住系统菜单、输入法和其他置顶窗口。
+    pub(crate) fn raise_full_bar(&self) {
+        self.bar.surf.raise_island(None, false, |h| h.0 as isize != self.full_win);
+    }
     pub fn draw_bar(&mut self) { self.draw_bar_in(None) }
     /// 只有 part 那几块的内容变了；别处也有变化、正在动时自动整条重画
     pub fn draw_bar_in(&mut self, part: Option<Part>) {
         if crate::display_power::off() { return; }
         if self.full || !self.cfg.bar_on() || !self.bar.hidden() { self.bar.edge = None; }
-        // 不显示时没有东西可滑，留着会一直以为还在动
-        if self.full || !self.cfg.bar_on() || self.bar.hidden() {
+        let passes = self.cfg.bar_passes_clicks(self.full);
+        // 换屏、缩放或重建渲染器可能只替换表面，首次显示时也要同步新窗口的样式。
+        if self.bar.passing != passes || passes && !self.bar.surf.shown.get() {
+            let hwnd = self.bar.surf.hwnd;
+            unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                let next = if passes { ex | WS_EX_TRANSPARENT.0 } else { ex & !WS_EX_TRANSPARENT.0 };
+                SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+                self.bar.passing = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0;
+            }
+        }
+        // 若系统没有接受穿透设置，仍要让全屏窗口收到输入。
+        let avoid = self.full && (!self.cfg.bar_in_fullscreen() || passes && !self.bar.passing);
+        // 不显示或穿透时没有东西可滑，留着会一直以为还在动。
+        if avoid || passes || !self.cfg.bar_on() || self.bar.hidden() {
             self.tray_hover(TrayFrom::Bar, None);
             self.bar.carry = None;
             self.bar.sweep.set(vec![], (0, 0), 1.0);
@@ -654,7 +673,8 @@ impl App {
             self.bar.eq = None;
             return;
         }
-        if self.full {
+        if avoid {
+            if self.bar.surf.shown.get() { self.bar.surf.show(false); }
             if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
             self.place_slot(None);
             return;
@@ -671,6 +691,7 @@ impl App {
         let appearing = !self.bar.surf.shown.get();
         if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
         let c = self.cfg.o;
+        let bar_alpha = c.bar_opacity(self.full, self.bar.mouse || self.bar.hold.is_some());
         let s = self.scale;
         let (sw, h) = ((self.screen.right - self.screen.left) as f32 / s, c.bar_total());
         let top = if c.low() { self.screen.bottom - (h * s).round() as i32 } else { self.screen.top };
@@ -703,7 +724,7 @@ impl App {
             (k, _) => k,
         };
         let blur = look.0 < crate::config::CLEAR && full < 1.0;
-        if !c.float_islands { self.bar.surf.glass(blur.then_some(plate), rad, c.blur); }
+        if !c.float_islands { self.bar.surf.glass(blur.then_some(plate), rad, c.blur * bar_alpha); }
 
         // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用
         let mut tray = tray::snap(|rev| self.bar.tray.borrow().contains_key(&rev));
@@ -781,7 +802,7 @@ impl App {
         let pos = arrange_bar(&mut zones, plate.x + pad, plate.x + plate.w - pad, space);
         let cards = if c.float_islands {
             let cards = floating::plates(&zones, &pos, plate);
-            self.bar.surf.glass_cards(if blur { &cards } else { &[] }, c.blur);
+            self.bar.surf.glass_cards(if blur { &cards } else { &[] }, c.blur * bar_alpha);
             cards
         } else { vec![] };
         for i in &mut tray { i.rect = RECT::default(); }
@@ -847,7 +868,7 @@ impl App {
         let span = part.filter(|_| rest).and_then(|p| b.laid.as_ref()?.touched(&laid, p));
         // 正好切在两块之间：多留一点会切到旁边胶囊的圆角，边上的抗锯齿就和整条画的不一样
         let part = span.map(|(l, r)| R::new(l, 0.0, r - l, b.surf.h as f32 / s));
-        let drawn = b.surf.try_draw_in(g, 255, part, |g| {
+        let drawn = b.surf.try_draw_in(g, (255.0 * bar_alpha).round() as u8, part, |g| {
             if c.float_islands {
                 for &(r, radius) in &cards {
                     if full < 1.0 { g.plate(r, radius, look); }
@@ -870,7 +891,10 @@ impl App {
             // 点击范围延伸到屏幕边缘；拖动时也按各自的位置算
             hits = row.iter().filter(|p| !matches!(p.0.d, D::Gap | D::Line | D::Slot | D::TraySpace)).map(|p| (R::new(p.1, 0.0, p.0.w, h), p.0.hit.clone())).collect();
             // 分层窗口的全透明像素会穿透鼠标，给托盘箭头的点击区垫一层最小可见度。
-            if let Some((r, _)) = hits.iter().find(|(_, hit)| *hit == Hit::More) {
+            if c.floating_bar() && !passes {
+                // 悬浮顶栏较淡时仍可从透明材质上的按钮空隙进入悬停状态。
+                for (r, _) in &hits { g.fill(tray_more_fill(*r, slide, s), 0.0, rgba(0, 0.005 / bar_alpha)); }
+            } else if let Some((r, _)) = hits.iter().find(|(_, hit)| *hit == Hit::More) {
                 g.fill(tray_more_fill(*r, slide, s), 0.0, rgba(0, 0.005));
             }
             // 拖动排序：拿着的跟着鼠标，同类的滑过去让位
@@ -1143,7 +1167,7 @@ impl App {
             *tray::MORE.lock().unwrap() = hits.iter().find(|h| h.1 == Hit::More).map(|(r, _)| RECT { left: l + (r.x * s) as i32, top: t + (r.y * s) as i32, right: l + ((r.x + r.w) * s) as i32, bottom: t + ((r.y + r.h) * s) as i32 });
             *tray::BAR.lock().unwrap() = Some((RECT { left: self.screen.left, top, right: self.screen.right, bottom: top + (h * s).round() as i32 }, if c.low() { 3 } else { 1 }));
         }
-        let slot_host = slot_right.map(|slot_right| {
+        let slot_host = slot_right.filter(|_| !self.full).map(|slot_right| {
             let bar_rc = RECT {
                 left: self.screen.left + (plate.x * s).round() as i32,
                 top: self.bar.surf.y + (plate.y * s).round() as i32,
@@ -1457,9 +1481,18 @@ impl App {
             }
             return;
         }
+        // 由实际点击所在的屏幕提供顶栏边界。溢出面板保持鼠标处弹出。
+        let anchor = if btn == 1 && self.cfg.bar_on() && self.tray_menu.is_none() {
+            let bar = self.bar_area();
+            let hit = self.bar.rect(&Hit::Tray(hw, uid));
+            let x = self.bar.surf.x + ((hit.x + hit.w / 2.) * self.scale).round() as i32;
+            (hit.w > 0. && (bar.top..bar.bottom).contains(&pt.1)).then_some(crate::flyout::Anchor {
+                bar, x, low: self.cfg.low(), scale: self.scale,
+            })
+        } else { None };
         // 按下时还没有回调，松手前补登记成功了。只给核实过的同一图标补发按下。
-        if owner.is_some_and(|press| press.waiting) { tray::click(&i, btn, tray::Phase::Down, pt.0, pt.1); }
-        tray::click(&i, btn, ph, pt.0, pt.1);
+        if owner.is_some_and(|press| press.waiting) { tray::click(&i, btn, tray::Phase::Down, pt, anchor); }
+        tray::click(&i, btn, ph, pt, anchor);
     }
 
     pub fn tray_drag_start(&mut self, hwnd: isize, uid: u32, from: TrayFrom, cap: HWND, sx: i32, sy: i32) {

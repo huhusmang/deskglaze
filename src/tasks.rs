@@ -1396,12 +1396,15 @@ fn resolve_aumid(aumid: &str, allow_shell: bool) -> Option<String> {
 // ---------- 启动 ----------
 
 /// 把文件放进剪贴板，可在资源管理器里粘贴；返回是否真的放进去了
-pub fn copy_files(v: &[String]) -> bool {
+pub fn copy_files(v: &[String]) -> bool { copy_files_seq(v, false).is_some() }
+
+pub fn copy_files_seq(v: &[String], record_self: bool) -> Option<u32> {
+    if v.is_empty() || v.iter().any(|p| p.is_empty() || p.contains('\0')) { return None; }
     let mut w: Vec<u16> = v.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     w.push(0);
     let d = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
     // 15 = CF_HDROP
-    unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()) }
+    unsafe { put_clip_seq(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat(), record_self) }
 }
 /// 剪贴板里复制的文件
 pub fn clip_files() -> Vec<String> {
@@ -1537,10 +1540,6 @@ fn copy_text_impl(s: &str, record_self: bool) -> Option<u32> {
     unsafe { put_clip_seq(13, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2), record_self) }
 }
 
-unsafe fn put_clip(kind: u32, data: &[u8]) -> bool {
-    put_clip_seq(kind, data, false).is_some()
-}
-
 unsafe fn put_clip_seq(kind: u32, data: &[u8], record_self: bool) -> Option<u32> {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     cancel_pending_paste();
@@ -1592,6 +1591,7 @@ pub struct ClipImg {
 
 /// 剪贴板后台读取并解码完成的条目载荷
 pub enum ReadyClipPayload {
+    Files(Vec<String>),
     Text(String),
     Image(ClipImg),
 }
@@ -3143,6 +3143,7 @@ fn shared_clip_image_for_hist_job(
 }
 
 struct ClipReadReq {
+    want_files: bool,
     seq: u32,
     order: u64,
     hist_gen: u64,
@@ -3265,6 +3266,25 @@ fn img_decode_queue() -> &'static ImgDecodeQueuePair {
     })
 }
 
+// Only record complete file groups. A partial replay is misleading, especially on paste.
+// Called on the reader thread with the original sequence open and privacy flags checked.
+unsafe fn history_files() -> Option<Vec<String>> {
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    let drop = HDROP(GetClipboardData(15).ok()?.0);
+    let count = DragQueryFileW(drop, u32::MAX, None);
+    if !(1..=128).contains(&count) { return None; }
+    let mut budget = 65536usize;
+    (0..count).map(|i| {
+        let n = DragQueryFileW(drop, i, None) as usize;
+        if !(1..=32767).contains(&n) { return None; }
+        budget = budget.checked_sub(n + 1)?;
+        let mut buf = vec![0u16; n + 1];
+        if DragQueryFileW(drop, i, Some(&mut buf)) as usize != n { return None; }
+        let path = String::from_utf16(&buf[..n]).ok()?;
+        (std::path::Path::new(&path).is_absolute() && !path.contains('\0')).then_some(path)
+    }).collect()
+}
+
 fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
     static TX: std::sync::OnceLock<std::sync::mpsc::Sender<ClipReadReq>> = std::sync::OnceLock::new();
     TX.get_or_init(|| {
@@ -3276,7 +3296,8 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                 let text_valid = || req.want_link || req.hist_gen == current_clip_hist_gen();
                 if !text_valid() { continue; }
                 let mut barred = false;
-                let text = if unsafe { IsClipboardFormatAvailable(13) }.is_ok() {
+                let files = req.want_files && req.want_hist && unsafe { IsClipboardFormatAvailable(15) }.is_ok();
+                let payload = if files || unsafe { IsClipboardFormatAvailable(13) }.is_ok() {
                     unsafe {
                         let mut n = 0;
                         let mut opened = false;
@@ -3293,6 +3314,8 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                         } else if clip_barred() {
                             barred = true;
                             None
+                        } else if files {
+                            history_files().map(ReadyClipPayload::Files)
                         } else {
                             GetClipboardData(13).ok().and_then(|h| {
                                 let g = HGLOBAL(h.0);
@@ -3303,7 +3326,7 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                                 let s = (len <= 65536).then(|| String::from_utf16_lossy(&v[..len]));
                                 let _ = GlobalUnlock(g);
                                 s
-                            }).filter(|s| !s.trim().is_empty())
+                            }).filter(|s| !s.trim().is_empty()).map(ReadyClipPayload::Text)
                         };
                         let _ = CloseClipboard();
                         res
@@ -3315,8 +3338,8 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                     mark_clip_seq_barred(req.seq);
                     continue;
                 }
-                if let Some(s) = text {
-                    if !text_valid() { continue; }
+                if let Some(payload) = payload {
+                    if !text_valid() || files && req.hist_gen != current_clip_hist_gen() { continue; }
                     READY_CLIPS.lock().unwrap().push_back(ReadyClip {
                         order: req.order,
                         hist_gen: req.hist_gen,
@@ -3324,7 +3347,7 @@ fn clip_reader_tx() -> &'static std::sync::mpsc::Sender<ClipReadReq> {
                         want_hist: req.want_hist,
                         want_img: false,
                         want_link: req.want_link,
-                        payload: ReadyClipPayload::Text(s),
+                        payload,
                     });
                     if req.ui != 0 {
                         unsafe { let _ = PostMessageW(Some(hw(req.ui)), crate::WM_NOTE, WPARAM(crate::NOTE_CLIP_IMG), LPARAM(0)); }
@@ -3384,9 +3407,11 @@ pub fn enqueue_clip_capture(
     want_img: bool,
     want_link: bool,
     offer: bool,
+    want_files: bool,
     ctl: HWND,
 ) {
     let _ = clip_reader_tx().send(ClipReadReq {
+        want_files,
         seq,
         order,
         hist_gen,
