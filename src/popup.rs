@@ -984,11 +984,11 @@ impl App {
         self.home(|a| matches!(a.pop, Some(Popup { kind: Kind::Preview(_), .. })) || a.rest.iter().any(|v| matches!(v.pop, Some(Popup { kind: Kind::Preview(_), .. }))))
     }
 
-    /// 是否正开着依赖本屏 Dock 的悬停/展开浮层（文件夹预览、扇形/网格展开或 Dock 窗口预览）
+    /// 只保留从本屏 Dock 展开的预览、分组和菜单。顶栏与插件也会打开同类弹窗。
     pub(crate) fn dock_holds_open(pop: Option<&Popup>) -> bool {
         let Some(p) = pop else { return false };
-        matches!(p.kind, Kind::Folder(_) | Kind::Fan(_) | Kind::Preview(_))
-            && !matches!(p.at, At::Below(_) | At::BelowRight(_) | At::Mid(_))
+        matches!(p.at, At::Above(..) | At::Under(..) | At::Beside(..))
+            && matches!(p.kind, Kind::Folder(_) | Kind::Fan(_) | Kind::Preview(_) | Kind::Menu(_))
     }
 
     pub(crate) fn sync_dock_hold(&mut self) {
@@ -4942,7 +4942,19 @@ mod tests {
         assert!(!App::dock_holds_open(Some(&mk(Kind::Preview("app".into()), At::Below(200.0)))));
         assert!(!App::dock_holds_open(Some(&mk(Kind::Preview("app".into()), At::Mid(200.0)))));
         assert!(!App::dock_holds_open(Some(&mk(Kind::Apps, At::Above(200.0, 72.0)))));
-        assert!(!App::dock_holds_open(Some(&mk(Kind::Menu(vec![]), At::Point(100.0, 100.0)))));
+    }
+    #[test]
+    fn dock_menu_holds_only_its_own_edge() {
+        let surf = Surface::bare(windows::core::w!("STATIC"), false, 1.0).unwrap();
+        let mut menu = Popup::new(Kind::Menu(vec![mi("选项", Act::None)]), surf, At::Point(100., 100.));
+        for at in [At::Above(200., 72.), At::Under(200., 72.), At::Beside(200., 72., false), At::Beside(200., 72., true)] {
+            menu.at = at;
+            assert!(App::dock_holds_open(Some(&menu)), "{at:?}");
+        }
+        for at in [At::Point(100., 100.), At::Side(10., 80., 20.), At::Below(200.), At::BelowRight(200.), At::Mid(200.)] {
+            menu.at = at;
+            assert!(!App::dock_holds_open(Some(&menu)), "{at:?}");
+        }
     }
     #[test]
     fn calendar() {
