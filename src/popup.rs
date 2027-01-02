@@ -2496,18 +2496,8 @@ impl App {
                 66.0
             }
             "bright" => {
-                let (external, probing) = crate::brightness::snapshot();
-                if inf.bright.is_none() && external.is_empty() {
-                    let card = R { h: 52.0, ..r };
-                    g.fill(card, g.soft(14.0), g.card());
-                    p.hover(g, card, g.soft(14.0), card.has(mx, my));
-                    g.text(t!("ctl.bright"), R::new(r.x + 14.0, y + 6.0, cw - 40.0, 18.0), 12.0, true, Al::L, g.fg());
-                    let status = if probing { t!("panel.loading") } else { t!("control.bright.none") };
-                    g.text(status, R::new(r.x + 14.0, y + 26.0, cw - 40.0, 18.0), 11.0, false, Al::L, g.fg2());
-                    g.glyph(0xE76C, R::new(r.x + cw - 22.0, y, 14.0, card.h), 9.0, g.fg2());
-                    hits.push((card, l("ms-settings:display")));
-                    return 60.0;
-                }
+                let (external, probing, unavailable) = crate::brightness::snapshot();
+                let fallback = inf.bright.is_none() && external.is_empty() && unavailable.is_empty();
                 let mut dy = 0.0;
                 let mut row = |title: &str, v: f32, target| {
                     let y = y + dy;
@@ -2522,6 +2512,21 @@ impl App {
                 for (i, d) in external.iter().enumerate() {
                     let name = if d.name.is_empty() { t!("control.display") } else { &d.name };
                     row(&format!("{} · {name}", i + 1), d.level, Some(d.target));
+                }
+                // 即便内屏可调，也要标明无法控制的外接屏，不把内屏滑块误当成全局亮度。
+                let missing = unavailable.iter().map(String::as_str).chain(fallback.then_some(""));
+                for name in missing {
+                    let title = if name.is_empty() { t!("ctl.bright") } else { name };
+                    let title = radio_label(title, |s| g.width(s, 12.0, true) <= cw - 40.0);
+                    let card = R { y: y + dy, h: 52.0, ..r };
+                    g.fill(card, g.soft(14.0), g.card());
+                    p.hover(g, card, g.soft(14.0), card.has(mx, my));
+                    g.text(&title, R::new(r.x + 14.0, card.y + 6.0, cw - 40.0, 18.0), 12.0, true, Al::L, g.fg());
+                    let status = if probing { t!("panel.loading") } else { t!("control.bright.none") };
+                    g.text(status, R::new(r.x + 14.0, card.y + 26.0, cw - 40.0, 18.0), 11.0, false, Al::L, g.fg2());
+                    g.glyph(0xE76C, R::new(r.x + cw - 22.0, card.y, 14.0, card.h), 9.0, g.fg2());
+                    hits.push((card, l("ms-settings:display")));
+                    dy += 60.0;
                 }
                 dy
             }
