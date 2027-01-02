@@ -1211,7 +1211,8 @@ impl App {
     }
 
     /// 固定导航和市场工具栏。分类在列表内，滚动时仍可切换页面、搜索和展开下载源。
-    fn plugin_tabs(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, cx: f32, w: f32, store: bool) {
+    fn plugin_tabs(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, cx: f32, w: f32, store: bool) -> f32 {
+        use crate::store::Sort;
         let y = M + TOP - 4.0;
         let mut x = cx + 18.0;
         for (market, title) in [(true, t!("set.store")), (false, t!("set.store.installed"))] {
@@ -1229,7 +1230,7 @@ impl App {
             g.text(title, R::new(x + 26.0, y, q.w - 26.0, 30.0), GROUP_TITLE, true, Al::L, ink);
             x += q.w + 16.0;
         }
-        if !store { return; }
+        if !store { return 40.0; }
 
         let label = t!("set.source");
         let bw = g.width(label, 12.0, false).ceil() + 36.0;
@@ -1241,18 +1242,29 @@ impl App {
         g.glyph(if p.sec == 1 { 0xE70E } else { 0xE70D }, R::new(source.x + bw - 21.0, source.y, 14.0, source.h), 9.0, ink);
         hits.push((source, Act::Sec(usize::from(p.sec != 1))));
 
-        let hot = self.cfg.val(crate::store::PAGE, "sort") == Some("hot");
-        let labels = [t!("set.store.sort.best"), t!("set.store.sort.hot")];
-        let sw = (labels.iter().map(|t| g.width(t, 12.0, true)).fold(0.0, f32::max) + 24.0).min((source.x - 10.0 - x) / 2.0);
-        let track = R::new(source.x - 10.0 - sw * 2.0, source.y, sw * 2.0, source.h);
+        let sort = self.store_sort();
+        let options = [
+            (Sort::Best, t!("set.store.sort.best")),
+            (Sort::Hot, t!("set.store.sort.hot")),
+            (Sort::Latest, t!("set.store.sort.latest")),
+        ];
+        let widths = options.map(|(_, t)| g.width(t, 12.0, true).ceil() + 24.0);
+        let total = widths.iter().sum::<f32>();
+        // 在小窗口里长译名可能挤到页签，把排序条移到下一行。
+        let wrap = source.x - 10.0 - total < x;
+        let track = if wrap { R::new(cx + 18.0, source.y + 38.0, total, source.h) }
+            else { R::new(source.x - 10.0 - total, source.y, total, source.h) };
         g.fill(track, 13.5, g.track());
-        g.knob(R::new(track.x + if hot { sw } else { 0.0 }, track.y, sw, track.h).inset(2.0));
-        for (i, t) in labels.into_iter().enumerate() {
-            let q = R::new(track.x + i as f32 * sw, track.y, sw, track.h);
-            let active = (i == 1) == hot;
+        let mut left = track.x;
+        for ((mode, t), sw) in options.into_iter().zip(widths) {
+            let q = R::new(left, track.y, sw, track.h);
+            let active = mode == sort;
+            if active { g.knob(q.inset(2.0)); }
             g.text(t, q, 12.0, active, Al::C, if active { g.on_knob() } else { g.fg() });
-            hits.push((q, Act::PlugSet("sort".into(), if i == 1 { "hot" } else { "" }.into())));
+            hits.push((q, Act::PlugSet("sort".into(), mode.key().into())));
+            left += sw;
         }
+        40.0 + (track.y - source.y)
     }
 
     /// 普通设置的侧栏和分节。向导只替换导航，复用同一个滚动视口和窗口按钮。
@@ -1352,8 +1364,7 @@ impl App {
 
         if p.tab == PLUG && !find && page.is_none() && store_title.is_none() {
             if store { self.store_search(g, p, hits, cx, (cx + w - 18.0).min(edge - 10.0)); }
-            self.plugin_tabs(g, p, hits, cx, w, store);
-            return (p.sec, 40.0);
+            return (p.sec, self.plugin_tabs(g, p, hits, cx, w, store));
         }
         // 小节：标题下面的一排，不跟着滚
         if !secs.is_empty() {
@@ -3543,14 +3554,10 @@ impl App {
         if s.late && !s.loading && s.err.is_empty() { r.note(t!("set.store.late")); }
         if s.list.is_empty() { r.note(if s.loading { t!("set.store.loading") } else if s.err.is_empty() { t!("set.store.empty") } else { "" }); }
         r.end();
-        let hot = self.cfg.val(store::PAGE, "sort") == Some("hot");
         // 清单更新后分类可能消失，按「全部」展示。
         let kinds = s.kinds(&s.list.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>());
         let pick = if p.shop == store::HAVE || p.shop == store::BEST && s.list.iter().any(|e| e.best.is_some()) || kinds.iter().any(|k| k.0 == p.shop) { p.shop.as_str() } else { "" };
-        // 推荐的插件单独放在最上面；搜索、选分类时和别的一样
-        let top = s.list.iter().find(|e| pick.is_empty() && p.query.trim().is_empty() && e.id == s.top);
-        let mut found: Vec<&store::Entry> = s.list.iter().filter(|e| s.fits(e, pick, &p.query) && !top.is_some_and(|t| t.id == e.id)).collect();
-        store::sort(&mut found, hot);
+        let (top, found) = s.results(pick, &p.query, self.store_sort());
         let (cols, cw) = r.cells(230.0, 2, 3);
         let (ph, ch) = (118.0, 210.0);
         let px = |n: f32| (n * self.scale).round() as i32;
@@ -4057,6 +4064,7 @@ impl App {
     fn plug_name<'a>(&'a self, id: &'a str) -> &'a str { self.plugins.list.iter().find(|p| p.id == id).map_or(id, |p| &p.name) }
     /// 装插件时计不计数，默认计
     fn store_tally(&self) -> bool { self.cfg.val(crate::store::PAGE, "count") != Some("0") }
+    fn store_sort(&self) -> crate::store::Sort { crate::store::Sort::from_setting(self.cfg.val(crate::store::PAGE, "sort")) }
     pub fn store_src(&self) -> usize { self.cfg.val(crate::store::PAGE, "source").and_then(|v| v.parse().ok()).filter(|n| *n < crate::store::SOURCES.len()).unwrap_or(0) }
     /// 插件文件有增减：重新扫描并刷新各处
     pub fn plug_reload(&mut self, force: bool) {
@@ -4618,6 +4626,10 @@ impl App {
                     self.sanitize_prefs_plugin_edit();
                     return self.draw_prefs_now();
                 };
+                if page == crate::store::PAGE && k == "sort" && canon != self.store_sort().key() {
+                    crate::store::clear_ask(None);
+                    if let Some(p) = self.prefs_mut() { p.scroll = 0.0; }
+                }
                 if let Some(p) = self.prefs_mut() {
                     if p.focus.as_deref() == Some(k.as_str()) {
                         p.focus = None;

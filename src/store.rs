@@ -35,6 +35,16 @@ pub const HAVE: &str = ":have";
 pub const UP: &str = ":up";
 /// 商店里的精选
 pub const BEST: &str = ":best";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sort { Best, Hot, Latest }
+impl Sort {
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value { Some("hot") => Self::Hot, Some("latest") => Self::Latest, _ => Self::Best }
+    }
+    pub fn key(self) -> &'static str {
+        match self { Self::Best => "", Self::Hot => "hot", Self::Latest => "latest" }
+    }
+}
 /// 插件写的分类；没写的是「其他」
 pub fn kind(s: &str) -> String {
     let s: String = s.trim().trim_start_matches(':').chars().filter(|c| !c.is_control()).take(12).collect();
@@ -55,7 +65,7 @@ pub enum Have { No, Same, Differs, /** 装着的比目录里的新 */ Newer, /**
 #[derive(Clone, Debug, PartialEq)]
 pub struct File { pub name: String, pub sha: String, pub size: usize }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry { pub id: String, pub name: String, pub desc: String, pub about: Vec<String>, pub notes: Vec<String>, pub news: Vec<String>, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 严格比对用版本键，不因 24 字符截断碰撞 */ pub version_key: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have, /** 签名目录里选中的版本；旧清单没有 */ pub pick: Option<Pick>, /** 要更新的程序才能用 */ pub old: bool, /** 精选里排第几 */ pub best: Option<usize>, /** 装过多少次，没有数据是 0 */ pub installs: u64, /** 从商店装好以后，主人改过 */ pub touched: bool }
+pub struct Entry { pub id: String, pub name: String, pub desc: String, pub about: Vec<String>, pub notes: Vec<String>, pub news: Vec<String>, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 严格比对用版本键，不因 24 字符截断碰撞 */ pub version_key: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have, /** 签名目录里选中的版本；旧清单没有 */ pub pick: Option<Pick>, /** 要更新的程序才能用 */ pub old: bool, /** 精选里排第几 */ pub best: Option<usize>, /** 装过多少次，没有数据是 0 */ pub installs: u64, /** 首次上架的 Unix 秒数 */ pub first_listed_at: Option<u64>, /** 从商店装好以后，主人改过 */ pub touched: bool }
 #[derive(Clone, Default)]
 pub struct Shop { pub list: Arc<Vec<Entry>>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Arc<Vec<String>>, /** 没下载到的（下载源 + 校验值，什么时候），过一会儿、刷新或换源后再试 */ fail: Arc<Vec<(String, Instant)>>, pub busy: Option<String>, tag: String, kinds: Arc<Vec<Kind>>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant>, /** 只能看：目录过期了，或者只有旧清单 */ pub look: bool, /** 装着的里面被撤销的 (插件, 原因) */ pub banned: Arc<Vec<(String, String)>>, /** 等主人再点一次确认的，见 catalog::key */ pub ask: String, /** 上次安装、更新失败的原因及归属插件 ID */ pub oops: String, pub oops_id: String, /** 当前目录身份（用于语言热切换时防止跨版本覆盖） */ doc_id: String }
 pub static SHOP: LazyLock<Mutex<Shop>> = LazyLock::new(|| Mutex::new(Shop::default()));
@@ -127,6 +137,20 @@ impl Shop {
         v.push(OTHER);
         v.into_iter().map(|k| (k.into(), self.label(k), used.iter().filter(|u| **u == k).count())).collect()
     }
+    /// 最新、搜索、筛选时推荐插件也参与排序。所有排序同分时都沿用清单顺序。
+    pub fn results(&self, pick: &str, find: &str, sort: Sort) -> (Option<&Entry>, Vec<&Entry>) {
+        use std::cmp::Reverse;
+        let top = if sort != Sort::Latest && pick.is_empty() && find.trim().is_empty() {
+            self.list.iter().find(|e| e.id == self.top)
+        } else { None };
+        let mut found: Vec<_> = self.list.iter().filter(|e| self.fits(e, pick, find) && !top.is_some_and(|t| t.id == e.id)).collect();
+        match sort {
+            Sort::Best => found.sort_by_key(|e| e.best.unwrap_or(usize::MAX)),
+            Sort::Hot => found.sort_by_key(|e| Reverse(e.installs)),
+            Sort::Latest => found.sort_by_key(|e| Reverse(e.first_listed_at)),
+        }
+        (top, found)
+    }
     /// 名称、说明、简介、备注、作者、分类里包含每一个搜索词；pick：空是全部，HAVE 是已安装，其他是分类
     pub fn fits(&self, e: &Entry, pick: &str, find: &str) -> bool {
         let ok_tab = match pick { "" => true, HAVE => e.have != Have::No, BEST => e.best.is_some(), k => e.kind == k };
@@ -165,7 +189,7 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if !plain(id) { return None; }
             ranks.fill(0);
-            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), about: vec![], notes: vec![], news: vec![], by: String::new(), kind: OTHER.into(), run: false, version: String::new(), version_key: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No, pick: None, old: false, best: None, installs: 0, touched: false });
+            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), about: vec![], notes: vec![], news: vec![], by: String::new(), kind: OTHER.into(), run: false, version: String::new(), version_key: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No, pick: None, old: false, best: None, installs: 0, first_listed_at: None, touched: false });
             continue;
         }
         let (k, x) = l.split_once('=')?;
@@ -710,8 +734,6 @@ pub fn refresh(ui: isize, force: bool, gap: u64, src: usize, own: &str) {
     if !ok { SHOP.lock().unwrap().loading = false; }
 }
 
-/// 商店里的先后：hot 时按安装次数，否则精选在前；一样的照清单原来的顺序
-pub fn sort(v: &mut [&Entry], hot: bool) { if hot { v.sort_by_key(|e| std::cmp::Reverse(e.installs)); } else { v.sort_by_key(|e| e.best.unwrap_or(usize::MAX)); } }
 pub fn times(n: u64) -> String { times_in(n, crate::lang::code()) }
 fn times_in(n: u64, lang: &str) -> String {
     let (unit, name) = match lang {
@@ -877,11 +899,43 @@ mod tests {
         let one = |id: &str| format!("[{id}]\nfile=plugin.ini|{}|1\n", "a".repeat(64));
         let mut l = parse(&format!("ref=v1\n{}{}{}{}", one("aa"), one("bb"), one("cc"), one("dd"))).unwrap().list;
         (l[1].installs, l[3].installs, l[3].best, l[2].best) = (5, 90, Some(0), Some(1));
-        let ids = |hot| { let mut v: Vec<&Entry> = l.iter().collect(); sort(&mut v, hot); v.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(" ") };
-        assert_eq!((ids(false).as_str(), ids(true).as_str()), ("dd cc aa bb", "dd bb aa cc"));
+        let shop = Shop { list: l.into(), ..Default::default() };
+        let ids = |sort| shop.results("", "", sort).1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(" ");
+        assert_eq!(ids(Sort::Best), "dd cc aa bb");
+        assert_eq!(ids(Sort::Hot), "dd bb aa cc");
+        assert_eq!(ids(Sort::Latest), "aa bb cc dd");
         assert_eq!([9999, 10_000, 12_345, 1_234_567].map(|n| times_in(n, "zh")), ["9999", "1 万", "1.2 万", "123 万"]);
         assert_eq!([999, 1500].map(|n| times_in(n, "en")), ["999", "1.5K"]);
         assert_eq!(["zh-TW", "ja", "ko", "fr", "de", "es"].map(|c| times_in(12_345, c)), ["1.2 萬", "1.2万", "1.2만", "12,3K", "12,3K", "12,3K"]);
+    }
+    #[test]
+    fn latest_includes_recommendation_and_keeps_filters_and_ties() {
+        for sort in [Sort::Best, Sort::Hot, Sort::Latest] {
+            assert_eq!(Sort::from_setting(Some(sort.key())), sort);
+        }
+        assert_eq!(Sort::from_setting(Some("unknown")), Sort::Best);
+        assert_eq!(Sort::from_setting(None), Sort::Best);
+
+        let h = "a".repeat(64);
+        let mut text = "ref=v1\n".to_string();
+        for (id, tag, name) in [("aa", "效率", "记录"), ("bb", "效率", "记录"), ("cc", "生活", "记录"), ("dd", "效率", "记录"), ("ee", "效率", "计时"), ("ff", "效率", "记录")] {
+            text += &format!("[{id}]\nname={name}\ntag={tag}\nfile=plugin.ini|{h}|1\n");
+        }
+        let mut list = parse(&text).unwrap().list;
+        for (e, t) in list.iter_mut().zip([None, Some(10), Some(40), Some(30), None, Some(30)]) {
+            e.first_listed_at = t;
+        }
+        let shop = Shop { list: list.into(), top: "bb".into(), ..Default::default() };
+        let ids = |pick, query, sort| {
+            let (top, entries) = shop.results(pick, query, sort);
+            (top.map(|e| e.id.as_str()), entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(" "))
+        };
+        for sort in [Sort::Best, Sort::Hot] {
+            assert_eq!(ids("", "", sort), (Some("bb"), "aa cc dd ee ff".into()));
+            assert_eq!(ids("", "记录", sort), (None, "aa bb cc dd ff".into()));
+        }
+        assert_eq!(ids("", "", Sort::Latest), (None, "cc dd ff bb aa ee".into()));
+        assert_eq!(ids("效率", "记录", Sort::Latest), (None, "dd ff bb aa".into()));
     }
     #[test]
     fn line_endings() {

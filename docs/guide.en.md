@@ -137,6 +137,8 @@ These open Windows Terminal, Spotlight and Resource monitor respectively. `:apps
 
 Search by name, description or author in **Settings → Plugin center**. Choose **Source** to change the download source. Check the author and permissions first. Plugins that run scripts have the same permissions as your user account.
 
+Select **Newest** in the plugin store to browse by first listing date. You can also search or filter by category. Updates keep the original listing date. Select **Default** to return to the recommended order.
+
 **After installation, turn on the plugin under Installed.** Select the gear to change its settings. You can also disable plugins or check for updates here.
 
 Install [Dynamic Island](https://github.com/perfree/deskglaze-island) or [Orbit](https://github.com/perfree/deskglaze-island-orbit) from the plugin store. Both leave a thin line when idle. Turn on **Always visible** in the plugin settings to keep the island visible. Each provider designs its compact view, tabs and context menu. Switching preserves other plugins’ activities, their order and your block list. Select “…” to reach activities that do not fit in the tab strip.

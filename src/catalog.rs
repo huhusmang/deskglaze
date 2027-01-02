@@ -23,7 +23,17 @@ pub struct StoreDoc { top: Option<String>, /** 精选，按先后 */ #[serde(def
 #[derive(Clone, Debug, Deserialize)]
 struct Category { name: String, en: String }
 #[derive(Clone, Debug, Deserialize)]
-pub struct Item { id: String, category: String, author: String, name: BTreeMap<String, String>, desc: BTreeMap<String, String>, #[serde(default)] about: BTreeMap<String, Vec<String>>, #[serde(default)] notes: BTreeMap<String, Vec<String>>, releases: Vec<Release> }
+pub struct Item {
+    id: String, category: String, author: String, name: BTreeMap<String, String>, desc: BTreeMap<String, String>,
+    #[serde(default)] about: BTreeMap<String, Vec<String>>, #[serde(default)] notes: BTreeMap<String, Vec<String>>,
+    #[serde(default, rename = "firstListedAt", deserialize_with = "listed_at")]
+    first_listed_at: Option<u64>,
+    releases: Vec<Release>,
+}
+// 可选的排序信息有误时，仅当作这一个插件没有记录上架时间。
+fn listed_at<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_u64().filter(|&t| t > 0))
+}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Release { version: Option<String>, source: Source, api: u32, min_app: Option<String>, permissions: Vec<String>, capabilities: Vec<String>, #[serde(default)] news: BTreeMap<String, Vec<String>>, package: Asset, files: Vec<Asset>, icon: Option<Asset>, preview: Option<Asset> }
@@ -125,6 +135,7 @@ impl StoreDoc {
                 id: p.id.clone(), name: say(&p.name, 24), desc: say(&p.desc, 400), about: say_list(&p.about, 8, 400), notes: say_list(&p.notes, 6, 320), news: say_list(&r.news, 6, 320), by: p.author.chars().take(24).collect(), kind: store::kind(&p.category),
                 run: r.capabilities.iter().any(|c| c == "run"), version: plugin::ver(r.version.as_deref().unwrap_or("")), version_key: plugin::ver_key(r.version.as_deref().unwrap_or("")), api: r.api, old: !r.fits(),
                 best: self.featured.iter().position(|x| *x == p.id), installs: self.installs.get(&p.id).copied().unwrap_or(0), touched: false, perms: plugin::perms(&r.permissions.join(",")), files: r.files.iter().map(Asset::file).collect(), icon: picture(&r.icon), preview: picture(&r.preview), have: Have::No,
+                first_listed_at: p.first_listed_at,
                 pick: Some(Pick { source: r.source.clone(), pack: r.package.file(), caps: r.capabilities.clone(), more: vec![] }),
             })
         }).collect()
@@ -396,6 +407,24 @@ mod tests {
         assert_eq!(ee.news, vec!["1.0 initial"]);
         assert_eq!(rich.list("ja")[0].about, ee.about);
         assert_eq!(rich.list("zh-TW")[0].news, ez.news);
+    }
+    #[test]
+    fn first_listing_is_optional_and_independent_of_release_selection() {
+        assert_eq!(doc(|_| {}).list("zh")[0].first_listed_at, None);
+        for bad in [json!(null), json!(0), json!(-1), json!(1.5), json!("yesterday"), json!({})] {
+            let d = doc(|v| v["plugins"][0]["firstListedAt"] = bad.clone());
+            assert_eq!(d.list("zh")[0].first_listed_at, None);
+        }
+        let d = doc(|v| {
+            let item = &mut v["plugins"][0];
+            item["firstListedAt"] = json!(1_798_800_000);
+            let mut next = item["releases"][0].clone();
+            next["version"] = json!("2.0.0");
+            next["api"] = json!(99);
+            item["releases"].as_array_mut().unwrap().insert(0, next);
+        });
+        let e = d.list("en").remove(0);
+        assert_eq!((e.version.as_str(), e.first_listed_at), ("1.0.0", Some(1_798_800_000)));
     }
     #[test]
     fn choosing() {
