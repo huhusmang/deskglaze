@@ -3,7 +3,7 @@
 //! `lrc` 是普通逐行歌词。这里只按歌名、歌手和时长匹配缓存，不读账号或音频。
 use super::{
     get, parse_lrc, plain, player_id, roaming,
-    timed::{self, Sheet},
+    timed::Sheet,
 };
 use crate::qrc::norm;
 use serde::Deserialize;
@@ -332,27 +332,30 @@ impl TagCache {
         let current: HashMap<_, _> = files.iter().map(|f| (&f.path, f.stamp)).collect();
         self.entries.retain(|path, cached| current.get(path) == Some(&cached.stamp));
 
-        // 索引命中时按可信度和修改时间挑选可用歌词，无需读取其他歌词文件。
+        // 先按可信度和修改时间挑选索引中最好的可用歌词。
         let mut candidates = files.iter().filter_map(|entry| {
             let meta = index.get(&entry.id)?;
             let s = score(&meta.name, &meta.artist, Some(meta.duration), artist, title, dur)?;
             Some((s, entry))
         }).collect::<Vec<_>>();
         candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, entry) in candidates {
+        let mut best: Option<(Score, Sheet)> = None;
+        for (s, entry) in candidates {
             if let Some(sheet) = self.sheet(&entry.path) {
-                return Some(sheet);
+                // 标签不提供时长，无法优于歌手和标题都精确匹配的索引。
+                if s.0 == 0 && s.1 == 0 {
+                    return Some(sheet);
+                }
+                best = Some((s, sheet));
+                break;
             }
         }
 
-        // 索引缺失、过时或没有可用歌词时，再用歌词标签匹配。
-        let mut best: Option<(Score, Sheet)> = None;
+        // 索引缺失或过时的文件也有机会胜过模糊匹配，同分时保留已有候选。
         for entry in files {
             if let Some(meta) = index.get(&entry.id) {
-                // 同一歌名、歌手的时长冲突不能绕过索引，通过标签再次命中。
-                if title_matches(&meta.name, title) && artist_match(&meta.artist, artist).is_some()
-                    && meta.duration > 0. && dur > 0. && (meta.duration - dur).abs() > 2.5
-                {
+                // 已按索引评分或因时长冲突排除，不能用省略合作歌手的标签重新评分。
+                if title_matches(&meta.name, title) && artist_match(&meta.artist, artist).is_some() {
                     continue;
                 }
             }
@@ -406,7 +409,7 @@ pub(super) fn lookup(artist: &str, title: &str, dur: f64) -> Option<Sheet> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let folder = lyrics_dir(&appdata, local.as_deref())?;
     lookup_in(&folder, &appdata.join("cached-tracks.json"), &CACHE, artist, title, dur, || {
-        get(|n| player_id(&n.app) == "lilt" && n.artist == artist && n.title == title).unwrap_or(false)
+        get(|n| (player_id(&n.app) == "lilt" && n.artist == artist && n.title == title).then_some(n.dur)).flatten()
     })
 }
 
@@ -416,20 +419,22 @@ fn lookup_in(
     cache: &Mutex<LookupCache>,
     artist: &str,
     title: &str,
-    dur: f64,
-    mut still_playing: impl FnMut() -> bool,
+    mut dur: f64,
+    mut current_duration: impl FnMut() -> Option<f64>,
 ) -> Option<Sheet> {
     let mut seen = None;
     for attempt in 0..8 {
         if attempt != 0 {
             std::thread::sleep(Duration::from_millis(450));
-            if !still_playing() {
-                return None;
+            // 标题可能先于时间轴更新，保留同一首歌最近一次有效的时长。
+            let latest = current_duration()?;
+            if latest > 0. {
+                dur = latest;
             }
         }
         let files = scan(folder);
         let index_stamp = FileStamp::read(index_path, MAX_INDEX);
-        let state = (index_stamp, files);
+        let state = (index_stamp, files, dur);
         if attempt != 0 && attempt != 7 && seen.as_ref() == Some(&state) {
             continue;
         }
@@ -446,6 +451,7 @@ fn lookup_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::timed;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("deskglaze-lilt-{name}-{}", std::process::id()));
@@ -574,6 +580,22 @@ mod tests {
     }
 
     #[test]
+    fn exact_solo_tag_beats_indexed_duet_even_if_its_tag_omits_the_partner() {
+        let root = temp("solo");
+        let folder = root.join("lyrics");
+        let now = SystemTime::now();
+        write_lyric_at(&folder, 701, "[ti:Song]\n[ar:A]\n[00:01.00]Duet", "", now);
+        write_lyric_at(&folder, 702, "[ti:Song]\n[ar:A]\n[00:01.00]Solo", "", now - Duration::from_secs(10));
+        let mut index = HashMap::new();
+        index.insert(701, TrackMeta { name: "Song".into(), artist: "A, B".into(), duration: 100. });
+        let sheet = find(&folder, &index, "A", "Song", 100.).unwrap();
+        assert_eq!(sheet.0[0].1, "Solo");
+        let sheet = find(&folder, &index, "A, B", "Song", 100.).unwrap();
+        assert_eq!(sheet.0[0].1, "Duet");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rejects_similar_artist_names_and_prefers_exact_artist() {
         let root = temp("artist");
         let folder = root.join("lyrics");
@@ -653,11 +675,29 @@ mod tests {
             if retries == 1 {
                 write_lyric(&folder, COUNT, "[ti:Delayed]\n[ar:A]\n[00:01.00]Ready", "");
             }
-            true
+            Some(100.)
         }).unwrap();
         assert_eq!(sheet.0[0].1, "Ready");
         assert_eq!(retries, 1);
         assert_eq!(cache.lock().unwrap().tags.reads - reads, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retries_use_late_duration_without_cache_changes() {
+        let root = temp("late-duration");
+        let folder = root.join("lyrics");
+        let index_path = root.join("cached-tracks.json");
+        write_lyric(&folder, 101, "[ti:Song]\n[ar:A]\n[00:01.00]Line", "");
+        std::fs::write(&index_path, r#"{"tracks":[{"track":{"id":101,"name":"Song","ar":[{"name":"A"}],"dt":240000}}]}"#).unwrap();
+        let cache = Mutex::new(LookupCache::default());
+        let mut retries = 0;
+        let sheet = lookup_in(&folder, &index_path, &cache, "A", "Song", 180., || {
+            retries += 1;
+            Some(if retries == 1 { 0. } else { 240. })
+        }).unwrap();
+        assert_eq!(sheet.0[0].1, "Line");
+        assert_eq!(retries, 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -675,7 +715,7 @@ mod tests {
             } else if retries == 2 {
                 std::fs::write(&index_path, r#"{"tracks":[{"track":{"id":101,"name":"Song","ar":[{"name":"A"}],"dt":100000}}]}"#).unwrap();
             }
-            true
+            Some(100.)
         }).unwrap();
         assert_eq!(sheet.0[0].1, "Line");
         assert_eq!(retries, 2);
