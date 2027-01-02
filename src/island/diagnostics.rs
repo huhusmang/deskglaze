@@ -180,7 +180,7 @@ pub fn audit(a: &mut App) -> Vec<String> {
     open(a, A::Tools);
     a.isle_drop(v.clone());
     ck("超限有提示", a.isle.shelf.len() == 50 && snap(a).2);
-    for _ in 0..9 { a.isle_do(Do::Leaf(true)); }
+    for _ in 0..9 { a.isle_do(Do::Leaf(1)); }
     paint(a);
     ck("最后一页是最早的", smart::leaf(a.isle.shelf.len(), SHELF_PAGE, a.isle.leaf).0 == (48..50));
     a.isle_do(Do::Mark(3)); a.isle_do(Do::Mark(5));
@@ -205,7 +205,7 @@ pub fn audit(a: &mut App) -> Vec<String> {
         ck("启用后可打开剪贴板", a.pages().contains(&A::Clips));
         a.isle.clips = (0..20).map(|i| Clip::new(format!("第 {i} 条"))).collect();
         open(a, A::Clips);
-        a.isle_do(Do::Leaf(true)); a.isle_do(Do::Leaf(true)); a.isle_do(Do::Leaf(true));
+        a.isle_do(Do::Leaf(1)); a.isle_do(Do::Leaf(1)); a.isle_do(Do::Leaf(1));
         paint(a);
         ck("第 20 条看得到", smart::leaf(a.isle.clips.len(), CLIP_PAGE, a.isle.leaf).0.contains(&19));
         a.isle_do(Do::ClipPin(19));
@@ -219,7 +219,7 @@ pub fn audit(a: &mut App) -> Vec<String> {
     // 任务：第 6 个翻得到
     a.isle.jobs = (1..=6).map(|i| Job { win: i, name: format!("任务 {i}"), pct: 0.5, state: 2 }).collect();
     open(a, A::Job(0));
-    a.isle_do(Do::Leaf(true));
+    a.isle_do(Do::Leaf(1));
     paint(a);
     ck("第 6 个任务", smart::leaf(a.isle.jobs.len(), JOB_PAGE, a.isle.leaf).0.contains(&5));
     // 固定的主活动不被新任务挤掉

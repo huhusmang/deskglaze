@@ -254,6 +254,7 @@ fn island_above_top_dock_and_fullscreen_input() {
         s.covered_by(s.bounds(), |h| h != a.dock.surf.hwnd)
     };
     // 先显示细线，后显示 Dock。展开才发生重叠，不依靠自动隐藏或定时修复。
+    a.island_down(0, 2, 2);
     a.island_up(0, 2, 2);
     let i = a.island.as_ref().unwrap();
     assert!(i.open && gfx::overlaps(i.surf.bounds(), a.dock.surf.bounds()));
