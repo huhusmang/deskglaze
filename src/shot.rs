@@ -289,6 +289,34 @@ pub fn run() {
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
         match k {
+            "appsconfirm" => {
+                use popup::{Act, At, Kind};
+                with(|a| a.open(Kind::Control, At::BelowRight(420.)));
+                pump(250);
+                with(|a| a.run(Act::Goto(settings::CONTROL)));
+                pump(250);
+                with(|a| a.open(Kind::Apps, At::Center));
+                pump(350);
+                let mut h = 0;
+                with(|a| {
+                    assert!(matches!(a.pop.as_ref().map(|p| &p.kind), Some(Kind::Apps)));
+                    // 走与电源菜单相同的确认流程，确认动作留空。
+                    a.run(Act::Confirm("Demo".into(), Box::new(Act::Keys(vec![]))));
+                    h = a.sub.as_ref().expect("确认菜单未打开").surf.hwnd.0 as isize;
+                });
+                emit(Ev::Move(h, 28, 28));
+                with(|a| {
+                    assert!(a.sub.is_some(), "移动鼠标时确认菜单不应关闭");
+                    assert!(matches!(a.pop.as_ref().map(|p| &p.kind), Some(Kind::Apps)));
+                });
+                emit(Ev::Key(h, VK_ESCAPE.0));
+                with(|a| {
+                    assert!(a.sub.is_none());
+                    assert!(matches!(a.pop.as_ref().map(|p| &p.kind), Some(Kind::Apps)));
+                    a.close_pop();
+                });
+                say("appsconfirm ok".into());
+            }
             "checksettings" => {
                 with(|a| a.check_settings_layouts());
                 say(format!("设置入口验证通过，共 {} 套布局", layout::LAYOUTS.len()));

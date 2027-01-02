@@ -91,12 +91,20 @@ impl Fade {
     }
     /// 只在打开时选方向。尺寸异步变化时保持原来的运动轨迹。
     pub fn style(&mut self, kind: &Kind, at: At, rect: crate::gfx::R, cfg: &crate::config::Opts, full: bool, surf: &Surface) {
+        let heavy = surf.heavy();
+        let direct_scale = (!heavy && surf.direct()).then_some(surf.scale);
+        self.set_motion(kind, at, rect, cfg, full, direct_scale);
+        if heavy { self.from = (0., 0.); }
+        self.opening();
+    }
+    fn set_motion(&mut self, kind: &Kind, at: At, rect: crate::gfx::R, cfg: &crate::config::Opts, full: bool, direct_scale: Option<f32>) {
         let low = cfg.low();
         let travel = cfg.motion().travel;
         let anchored = cfg.float_islands && matches!(at, At::Below(_) | At::BelowRight(_) | At::Mid(_))
             && matches!(kind, Kind::Clock | Kind::Notes | Kind::Control | Kind::Panel(_) | Kind::Monitor | Kind::Tray | Kind::Wifi);
         let vertical = match at {
             At::Above(..) => 1.,
+            At::Center => 0.,
             At::Point(_, y) if y > rect.y + rect.h / 2. => 1.,
             At::Below(_) | At::BelowRight(_) | At::Mid(_) if low => 1.,
             _ => -1.,
@@ -123,9 +131,9 @@ impl Fade {
         let offset = (movement(offset.0), movement(offset.1));
         let duration = cfg.motion().panel_time;
         self.times = (times.0 * duration, times.1 * duration);
-        self.from = if surf.heavy() { (0., 0.) } else { offset };
+        self.from = offset;
         self.native = None;
-        if !surf.heavy() && surf.direct() && (anchored || matches!(kind, Kind::Apps | Kind::Control | Kind::Notes)) {
+        if let Some(scale) = direct_scale.filter(|_| anchored || matches!(kind, Kind::Apps | Kind::Control | Kind::Notes)) {
             let scale_in = cfg.motion_style == 1 && matches!(kind, Kind::Control | Kind::Notes);
             let (x, y, shrink) = if anchored || scale_in || matches!(kind, Kind::Apps) && !full {
                 let x = match at {
@@ -137,10 +145,9 @@ impl Fade {
                 let k = (34. / rect.w.max(rect.h).max(1.)).min(if anchored { 0.09 } else if scale_in { 0.065 } else { 0.045 }) * travel;
                 (x.clamp(0., rect.w) * k, y.clamp(0., rect.h) * k, k)
             } else { (offset.0, offset.1, 0.) };
-            self.native = Some(Transform { x: x * surf.scale, y: y * surf.scale, shrink });
+            self.native = Some(Transform { x: x * scale, y: y * scale, shrink });
             self.from = (0., 0.);
         }
-        self.opening();
     }
     fn alpha(&self) -> f32 { self.opacity.sample(self.elapsed).0 }
     pub fn moving(&self) -> bool { self.curve.from != self.curve.to && self.elapsed < self.curve.seconds }
@@ -429,5 +436,29 @@ mod tests {
         assert!(!same_thumb_props(&base, &crop));
         let faded = DWM_THUMBNAIL_PROPERTIES { opacity: 128, ..base };
         assert!(!same_thumb_props(&base, &faded));
+    }
+
+    #[test]
+    fn centered_apps_fade_stays_symmetric() {
+        let mut f = Fade::new();
+        let rect = crate::gfx::R::new(640.0, 260.0, 680.0, 600.0);
+        let cfg = crate::config::Opts::default();
+        let scale = 1.5;
+        f.set_motion(&Kind::Apps, At::Center, rect, &cfg, false, Some(scale));
+        let tr = f.native.expect("直接上屏的应用面板应有缩放变换");
+        assert!(tr.shrink > 0.);
+        let (cx, cy) = (rect.w * scale * 0.5, rect.h * scale * 0.5);
+        for progress in [0., 0.5, 1.] {
+            let (x, y, k) = tr.at(progress);
+            assert!((x + cx * k - cx).abs() < 1e-3);
+            assert!((y + cy * k - cy).abs() < 1e-3);
+        }
+        f.set_motion(&Kind::Apps, At::Center, rect, &cfg, false, None);
+        assert!(f.native.is_none());
+        assert_eq!(f.from, (0., 0.));
+
+        // 全屏面板沿用原地淡入，不随固定位置缩放。
+        f.set_motion(&Kind::Apps, At::Center, rect, &cfg, true, Some(scale));
+        assert_eq!(f.native.unwrap().at(0.), (0., 0., 1.));
     }
 }
