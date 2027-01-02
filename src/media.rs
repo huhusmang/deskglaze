@@ -1495,6 +1495,67 @@ mod tests {
         assert!(a.0 && a.2 && a.3 && a.4 < a.5);
         assert!(b.0 && b.4 > a.4 && b.6 == a.6);
     }
+    // 不播放媒体，不给现有播放器发指令，只订阅测试进程自己发布的系统媒体会话。
+    #[test]
+    #[ignore = "需要 Windows 交互式桌面，将短暂发布一个没有音源的已暂停 SMTC 测试会话"]
+    fn live_smtc_title() -> windows::core::Result<()> {
+        use windows::Media::{MediaPlaybackStatus, MediaPlaybackType, Playback::MediaPlayer};
+        struct Apartment;
+        impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()?; }
+        let _com = Apartment;
+        let m = Manager::RequestAsync()?.join()?;
+        let player = MediaPlayer::new()?;
+        player.CommandManager()?.SetIsEnabled(false)?;
+        let control = player.SystemMediaTransportControls()?;
+        control.SetIsPlayEnabled(true)?;
+        control.SetIsEnabled(true)?;
+        let display = control.DisplayUpdater()?;
+        display.SetType(MediaPlaybackType::Music)?;
+        let key = format!("DG-SMTC-{}", std::process::id());
+        let set = |step: u8| -> windows::core::Result<()> {
+            display.MusicProperties()?.SetTitle(&format!("{key}-{step}").into())?;
+            display.Update()
+        };
+        set(0)?;
+        control.SetPlaybackStatus(MediaPlaybackStatus::Paused)?;
+        let begin = Instant::now();
+        let s = loop {
+            let list = m.GetSessions()?;
+            let own = (0..list.Size()?).filter_map(|i| list.GetAt(i).ok()).find(|s| {
+                s.TryGetMediaPropertiesAsync().and_then(|o| o.join()).and_then(|p| p.Title())
+                    .is_ok_and(|t| t.to_string() == format!("{key}-0"))
+            });
+            if let Some(s) = own { break s; }
+            assert!(begin.elapsed() < Duration::from_secs(5), "测试媒体会话未注册");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let (tx, rx) = channel();
+        let w = Watch::new(s, &tx);
+        let (mut wait, mut covers, mut song) = (TrackWait::default(), Covers::default(), String::new());
+        let gen = GEN.load(Relaxed);
+        update(Some(&w.s), true, &mut song, &mut wait, &mut covers, &tx, gen);
+        for step in 1..=5 {
+            let t = Instant::now();
+            set(step)?;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(3)).expect("没有收到媒体属性事件") {
+                    Msg::Cover(id, art) => covers.finish(id, art, &tx, gen),
+                    Msg::Props => { update(Some(&w.s), true, &mut song, &mut wait, &mut covers, &tx, gen); }
+                    _ => {}
+                }
+                if get(|n| n.title == format!("{key}-{step}")) == Some(true) { break; }
+                assert!(t.elapsed() < Duration::from_secs(3), "未更新到当前标题");
+            }
+            println!("SMTC {step}: {} µs", t.elapsed().as_micros());
+        }
+        drop(w);
+        control.SetIsEnabled(false)?;
+        player.Close()?;
+        *NOW.lock().unwrap() = None;
+        Ok(())
+    }
+
     /// 实机看一遍真实播放器（先让它放歌）：cargo test live -- --ignored --nocapture
     #[test]
     #[ignore = "需要本机播放器正在播放媒体，手动检查会话状态"]
