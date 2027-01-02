@@ -3716,7 +3716,17 @@ impl App {
                 return self.draw_pop();
             }
             Act::Tab(i) if matches!(self.pop, Some(Popup { kind: Kind::Apps | Kind::Monitor, .. })) => { if let Some(p) = &mut self.pop { (p.tab, p.scroll, p.page) = (*i, 0.0, None); p.clear_query(); } return self.draw_pop(); }
-            Act::Goto(i) => { let i = *i; self.sub = None; if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.leave = true; self.close_pop(); } self.open_prefs(); return self.in_prefs(|s| s.setting(Act::Tab(i))); }
+            Act::Goto(i) => {
+                let i = *i;
+                self.sub = None;
+                if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) {
+                    // 只有子菜单返回时才会消费 leave，顶层面板不能把关闭请求留给下一个菜单。
+                    self.leave = self.in_sub_ctx;
+                    self.close_pop();
+                }
+                self.open_prefs();
+                return self.in_prefs(|s| s.setting(Act::Tab(i)));
+            }
             Act::Monitor => {
                 let w = (self.screen.right - self.screen.left) as f32 / self.scale;
                 let at = match &self.pop { Some(Popup { kind: Kind::Control, at, .. }) => *at, _ => At::BelowRight(w - 8.0) };
