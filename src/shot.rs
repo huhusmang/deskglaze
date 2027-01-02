@@ -87,6 +87,100 @@ fn spinner(k: usize) -> isize {
 
 fn with(f: impl FnOnce(&mut app::App)) { APP.with(|a| if let Some(a) = a.borrow_mut().as_mut() { f(a) }) }
 
+/// --shot laydismiss:lulu。真实图层右键走插件进程；离屏时只模拟钩子拿到的命中窗口和前台窗口。
+fn check_layer_menu(source: isize) -> bool {
+    let mut menu = None;
+    with(|a| a.on_pop(|a| {
+        let p = a.pop.as_ref().expect("图层右键菜单");
+        let watch = p.layer_watch.as_ref().unwrap();
+        assert_eq!(watch.source, source);
+        let popup::Kind::Menu(items) = &p.kind else { panic!("不是菜单") };
+        menu = Some((p.surf.hwnd.0 as isize, watch.input.clone(), items.clone(), p.at, a.at));
+    }));
+    let (root, input, items, at, view) = menu.unwrap();
+    let submenu = items.iter().position(|m| matches!(m.act, popup::Act::PlugSub(_)));
+    let hover_submenu = |h, index: usize| {
+        let mut row = None;
+        with(|a| a.at_view(view, |a| {
+            // 重开后滚动位置会复位。借助键盘选中逻辑把长菜单的目标行滚进视口。
+            let p = a.pop.as_mut().unwrap();
+            if p.max > 0. { p.sel = index + 1; a.draw_pop(); }
+            let r = a.pop.as_ref().unwrap().find(&|act| matches!(act, popup::Act::PlugSub(_))).expect("可见的子菜单入口");
+            row = Some((((r.x + r.w / 2.) * a.scale) as i32, ((r.y + r.h / 2.) * a.scale) as i32));
+        }));
+        let (x, y) = row.unwrap();
+        emit(Ev::Move(h, x, y));
+        pump(260);
+    };
+    let check = |open: bool, child: bool| with(|a| a.at_view(view, |a| {
+        assert_eq!(a.pop.is_some(), open);
+        assert_eq!(a.pop.as_ref().is_some_and(|p| p.child.is_some()), child);
+    }));
+    let reopen = || with(|a| a.at_view(view, |a| a.toggle_layer_menu(items.clone(), at, source)));
+    input.click(root, false);
+    input.click(source, true);
+    assert!(!input.escape(root));
+    pump(80);
+    check(true, false);
+    if let Some(i) = submenu {
+        hover_submenu(root, i);
+        with(|a| a.at_view(view, |a| {
+            let child = a.pop.as_ref().unwrap().child.as_ref().expect("悬浮展开子菜单");
+            input.click(child.surf.hwnd.0 as isize, false);
+        }));
+        pump(80);
+        check(true, true);
+    }
+    // 连同进程的顶栏也算菜单外，完全没有 Blur 时也必须收起整条链。
+    with(|a| input.click(a.bar.surf.hwnd.0 as isize, false));
+    pump(100);
+    check(false, false);
+    assert!(!input.escape(0));
+
+    reopen();
+    pump(180);
+    // 旧通知晚到，不能关掉下一次右键新开的菜单。
+    let current = || {
+        let mut state = None;
+        with(|a| a.at_view(view, |a| {
+            let p = a.pop.as_ref().unwrap();
+            state = Some((p.surf.hwnd.0 as isize, p.layer_watch.as_ref().unwrap().input.clone()));
+        }));
+        state.unwrap()
+    };
+    let (old, pending) = current();
+    pending.click(source, false);
+    emit(Ev::Blur(old));
+    check(false, false);
+    reopen();
+    pump(200);
+    check(true, false);
+    let (next, active) = current();
+    if let Some(i) = submenu {
+        hover_submenu(next, i);
+        check(true, true);
+        assert!(active.escape(0));
+        pump(100);
+        check(true, false);
+    }
+    assert!(active.escape(0));
+    pump(100);
+    check(false, false);
+
+    // 点回插件本体的左键是外部点击，原地再次右键由图层自己切换。
+    reopen();
+    current().1.click(source, false);
+    pump(100);
+    check(false, false);
+    reopen();
+    current().1.click(source, true);
+    pump(80);
+    check(true, false);
+    reopen();
+    check(false, false);
+    submenu.is_some()
+}
+
 /// 模拟长列表和窄屏，不读写实际应用的音量。
 fn check_mixer_scroll(a: &mut app::App) {
     use crate::mixer::{Mixer, ROW_H};
@@ -763,16 +857,20 @@ pub fn run() {
             // 点固定的文件夹
             "stack" => { with(|a| if let Some(i) = a.dock.items.iter().position(|i| i.pinned && std::path::Path::new(&i.target).is_dir()) { a.dock_click(i); } else { say(format!("没有文件夹 {:?}", a.dock.items.iter().map(|i| i.target.clone()).collect::<Vec<_>>())); }); pump(500); }
             "plugmenu" => { with(|a| if let Some(k) = a.plugins.list.iter().position(|p| p.id == v) { let m = a.plugin_menu(k); let w = (a.screen.right - a.screen.left) as f32 / a.scale; a.toggle(popup::Kind::Menu(m), popup::At::Below(w / 2.0 - 60.0)); }); pump(500); }
-            "laymenu" => {
+            "laymenu" | "laydismiss" => {
                 let mut at = None;
-                with(|a| at = a.layers.iter().find(|l| l.plug == v).map(|l| (l.hwnd, l.x + l.w / 2, l.y + l.h / 2)));
-                let Some((h, x, y)) = at else { say(format!("没有图层 {v}")); continue };
+                with(|a| at = a.layers.iter().find(|l| l.plug == v && l.hit && l.shown).map(|l| (l.hwnd, l.x + l.w / 2, l.y + l.h / 2)));
+                let Some((h, x, y)) = at else {
+                    assert_ne!(k, "laydismiss", "没有可交互图层 {v}");
+                    say(format!("没有图层 {v}")); continue
+                };
                 *CURSOR.lock().unwrap() = Some((x, y));
                 with(|a| { a.layer_mouse(h, "down", 1); });
                 pump(30);
                 with(|a| { a.layer_mouse(h, "up", 1); });
                 *CURSOR.lock().unwrap() = None;
                 pump(300);
+                if k == "laydismiss" { say(format!("laydismiss {v} ok, submenu={}", check_layer_menu(h))); }
             }
             // 商店：选分类、输入搜索词
             "storetab" => { with(|a| a.in_prefs(|a| a.run(popup::Act::StoreTab(v.into())))); pump(200); }

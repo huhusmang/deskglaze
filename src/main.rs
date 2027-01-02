@@ -193,6 +193,7 @@ pub const NOTE_OPEN_READY: usize = 90;
 pub const NOTE_NOTIFY_ICON: usize = 91;
 pub const NOTE_FOLDER: usize = 92;
 pub const NOTE_LENS: usize = 93;
+pub const NOTE_LAYER_MENU: usize = 94;
 /// Alt+Tab 钩子唤醒消息（真实事件与会话 ID 存于 winkey 进程内队列，不信任消息参数）
 pub const WM_ALTTAB: u32 = WM_APP + 20;
 pub const WM_IME_FALLBACK: u32 = WM_APP + 21;

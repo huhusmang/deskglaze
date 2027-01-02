@@ -871,7 +871,8 @@ impl App {
                     if let Some(i) = self.plugins.list.iter().position(|p| p.id == id) {
                         let mut m = self.layer_menu(k);
                         m.extend(self.layer_plugin_menu(i, x, y));
-                        self.at_view(p.at, |a| a.toggle(popup::Kind::Menu(m), popup::At::Point(x, y)));
+                        let source = self.layers[k].hwnd;
+                        self.at_view(p.at, |a| a.toggle_layer_menu(m, popup::At::Point(x, y), source));
                     }
                 }
                 Notice::Pick(name) => if let Some(k) = self.layers.iter().position(|l| l.plug == id && l.name == name) { self.layer_pick(k); },
@@ -1400,7 +1401,7 @@ impl Scene {
             }
         }
         if what == "up" && b == 1 {
-            self.bridge.notice(Notice::Menu(plug.clone(), x, y));
+            self.bridge.notice(Notice::Menu(name.clone(), x, y));
         }
         self.bridge.input(format!("{{\"name\":{},\"type\":\"{say}\",\"x\":{:.1},\"y\":{:.1},\"button\":{b}{more}}}", crate::live::quote(&name), x - off.0, y - off.1));
         if land { self.layer_draw(); }

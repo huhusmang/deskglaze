@@ -3232,6 +3232,7 @@ impl App {
                 // 出界点击由 quiet 的鼠标监听处理，真正切到别的应用仍然收起。
                 if self.dock.panel_game != 0 && unsafe { GetForegroundWindow() }.0 as isize == self.dock.panel_game { return; }
                 if (self.tray_menu.is_some() || self.tray_drag.is_some()) && matches!(self.pop, Some(Popup { kind: Kind::Tray, .. })) { return; }
+                if self.pop.as_ref().is_some_and(|p| p.layer_watch.is_some()) { return self.close_pop_ex(false); }
                 let k = self.pop.as_ref().map(|p| p.kind.id()).unwrap_or(0);
                 self.close_pop();
                 self.closed_at = Some((k, Instant::now()));
@@ -3741,6 +3742,7 @@ impl App {
                 });
                 self.icons.apps_fill();
             }
+            NOTE_LAYER_MENU => self.on_pop(|a| a.layer_menu_input()),
             NOTE_AWAY if crate::quiet::take_away() => {
                 self.close_win_v_clips();
                 self.each(|a| {
