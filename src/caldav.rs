@@ -19,7 +19,7 @@ pub struct Event {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
-    /// 缺少 DTEND 时仅给索引预留时长，避免把估计值当作日程安排。
+    /// 没有结束时间或时长时仅给索引预留时长，避免把估计值当作日程安排。
     #[serde(default)]
     pub has_end: bool,
     /// 远端的事件标识；用于区分"同一时间同一标题但其实是两个事件"的情况
@@ -299,7 +299,7 @@ pub(crate) fn sample_agenda() {
     let (today, next) = (date(day), date(day + 1));
     let events = parse_events(&format!(
         "BEGIN:VEVENT\nDTSTART;VALUE=DATE:{today}\nSUMMARY:全天事项\nEND:VEVENT\n\
-         BEGIN:VEVENT\nDTSTART:{today}T110000\nDTEND:{today}T124500\nSUMMARY:团队周会\nEND:VEVENT\n\
+         BEGIN:VEVENT\nDTSTART:{today}T110000\nDURATION:PT1H45M\nSUMMARY:团队周会\nEND:VEVENT\n\
          BEGIN:VEVENT\nDTSTART:{today}T233000\nDTEND:{next}T013000\nSUMMARY:跨天日程\nEND:VEVENT"
     ), "iCloud").unwrap();
     assert_eq!(events.len(), 3);
@@ -483,7 +483,7 @@ fn fetch_source(s: &Source, gen: u64) -> Result<(Vec<Event>, bool), String> {
     }
 }
 /// 解析规则变更时递增，旧版本缓存自动触发一次完整历史刷新。
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 fn version_file(id: &str) -> PathBuf { dir().join("versions").join(format!("{id}.txt")) }
 /// 上一次完整刷新成功的时间：只有完整刷新才更新，增量同步不会重置它
 fn full_stamp(id: &str) -> PathBuf { dir().join("versions").join(format!("{id}.full")) }
@@ -1133,6 +1133,40 @@ fn has_date_value(block: &str, name: &str) -> bool {
         .and_then(|l| l.split_once(':').map(|(p, _)| p))
         .is_some_and(|params| params.split(';').skip(1).any(|x| x.eq_ignore_ascii_case("VALUE=DATE")))
 }
+/// ICS 也可以用 DURATION 代替 DTEND。只读事件自身的时长，忽略嵌套的提醒。
+fn duration_end(block: &str, start: i64, tz: i64, zone: &str, all_day: bool) -> Option<i64> {
+    let value = field(block.split("BEGIN:VALARM").next()?, "DURATION")?;
+    let value = value.strip_prefix('+').unwrap_or(&value).strip_prefix('P')?;
+    let number = |s: &str| {
+        if !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        s.parse::<u32>().ok().map(i64::from)
+    };
+    let (date, time) = value.split_once('T').map_or((value, None), |(d, t)| (d, Some(t)));
+    let days = if date.is_empty() { 0 }
+        else if let Some(d) = date.strip_suffix('D') { number(d)? }
+        else if time.is_none() { number(date.strip_suffix('W')?)? * 7 }
+        else { return None };
+    // 按日历加天，跨夏令时后仍是原来的本地钟点；小时、分、秒按实际时长累加。
+    let limit = days_from_civil(10000, 1, 1) * 86400;
+    let mut end = start;
+    if days > 0 {
+        let wall = start + tz + days * 86400;
+        if wall >= limit { return None; }
+        end = wall - offset_for_wall(wall, zone)?;
+    }
+    if let Some(mut rest) = time {
+        if all_day || rest.is_empty() { return None; }
+        for (unit, scale) in [('H', 3600), ('M', 60), ('S', 1)] {
+            if let Some((digits, tail)) = rest.split_once(unit) {
+                end += number(digits)? * scale;
+                rest = tail;
+            }
+        }
+        if !rest.is_empty() { return None; }
+    }
+    (end > start && end < limit).then_some(end)
+}
+
 fn parse_event(block: &str, calendar: &str, calendar_id: &str) -> Option<Event> {
     let status = field(block, "STATUS").unwrap_or_default();
     if status.eq_ignore_ascii_case("CANCELLED") { return None; }
@@ -1141,13 +1175,14 @@ fn parse_event(block: &str, calendar: &str, calendar_id: &str) -> Option<Event> 
     let all_day = has_date_value(block, "DTSTART");
     let (start, tz, zone) = parse_time(&block, "DTSTART", &ds, all_day)?;
     // 显式给出 DTEND 却解析不了（例如时区未知）就整条跳过，不能悄悄换成默认时长
-    let end = match de.as_deref() {
-        Some(v) => parse_time(block, "DTEND", v, all_day)?.0,
-        None => start + if all_day { 86400 } else { 3600 },
+    let explicit_end = match de.as_deref() {
+        Some(v) => Some(parse_time(block, "DTEND", v, all_day)?.0),
+        None => duration_end(block, start, tz, &zone, all_day),
     };
+    let end = explicit_end.unwrap_or(start + if all_day { 86400 } else { 3600 });
     let title = unescape(&field(block, "SUMMARY").unwrap_or_else(|| "（无标题）".into()));
     let uid = field(block, "UID").unwrap_or_default();
-    Some(Event { title, calendar: calendar.into(), start, end, all_day, has_end: de.is_some(), uid, tz, zone, calendar_id: calendar_id.into(), source_id: String::new() })
+    Some(Event { title, calendar: calendar.into(), start, end, all_day, has_end: explicit_end.is_some(), uid, tz, zone, calendar_id: calendar_id.into(), source_id: String::new() })
 }
 /// 解析时间字段，同时返回 (UTC 时刻, 该时刻的本地偏移, 事件自己的时区)：
 /// 时区是 "Z"（UTC）、空（浮动时间）或 TZID；重复规则按本地日期递推时要用
@@ -1391,6 +1426,19 @@ mod tests {
         let bad = "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261201\r\nRRULE:FREQ=DAILY;UNTIL=nonsense\r\nSUMMARY:坏\r\nEND:VEVENT";
         let b = parse_events(bad, "工作").unwrap();
         assert!(b.len() < 10, "非法 UNTIL 不应展开到窗口上限，实际 {}", b.len());
+    }
+    #[test]
+    fn event_duration_is_an_end_time_but_an_alarm_or_placeholder_is_not() {
+        let event = |line: &str| parse_event(&format!("DTSTART:20270102T232000Z\n{line}"), "iCloud", "work").unwrap();
+        for (length, seconds) in [("PT1H35M", 5700), ("+P2DT5S", 172805), ("P1W", 604800)] {
+            let e = event(&format!("DURATION:{length}"));
+            assert!(e.has_end);
+            assert_eq!(e.end - e.start, seconds);
+        }
+        for line in ["", "BEGIN:VALARM\nDURATION:PT15M\nEND:VALARM", "DURATION:PT", "DURATION:PT3M1H",
+            "DURATION:-PT5M", "DURATION:P12345678987654321D", "DURATION:PT0S"] {
+            assert!(!event(line).has_end, "{line}");
+        }
     }
     #[test]
     fn explicit_value_date_time_is_not_an_all_day_event() {
