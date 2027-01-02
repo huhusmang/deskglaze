@@ -141,6 +141,12 @@ fn menu_position(win: RECT, work: RECT, pt: (i32, i32), near: i32) -> Option<(i3
     ((x, y) != (win.left, win.top)).then_some((x, y))
 }
 
+// Qt 的菜单和提示框都是无边框工具窗口。忽略先到达的提示，继续等真正的菜单。
+fn tray_decoration(class: &str) -> bool {
+    matches!(class, "tooltips_class32" | "SysShadow")
+        || class.starts_with("Qt") && class.contains("QWindowToolTip")
+}
+
 fn tray_menu(h: HWND) -> bool {
     let class = crate::tasks::class_of(h);
     if class == "#32768" { return true; }
@@ -198,7 +204,7 @@ unsafe extern "system" fn on_event(hook: HWINEVENTHOOK, ev: u32, h: HWND, obj: i
             let popup = (st & (WS_POPUP.0 | WS_CAPTION.0 | WS_THICKFRAME.0)) == WS_POPUP.0
                 && ex & WS_EX_APPWINDOW.0 == 0 && anchor.near(r) && flies(h)
                 && (ex & WS_EX_TOOLWINDOW.0 != 0 || GetWindow(h, GW_OWNER).is_ok() || crate::tasks::title_of(h).is_empty())
-                && !matches!(crate::tasks::class_of(h).as_str(), "tooltips_class32" | "SysShadow");
+                && !tray_decoration(&crate::tasks::class_of(h));
             if standard || popup {
                 let Some(work) = crate::view::work_of(crate::view::mon_at(pt.0, pt.1)) else { return };
                 let Some((x, y)) = anchor.position(r, work) else { return };
@@ -305,6 +311,53 @@ mod tests {
             assert_eq!(menu_position(rc(400, 100, 600, 270), work, pt, 20), None);
         }
         assert_eq!(menu_position(menu, rc(0, 0, 190, 180), (100, 100), 20), None);
+    }
+
+    #[test]
+    fn qt_tooltips_do_not_claim_the_tray_menu_click() {
+        for class in ["Qt6121QWindowToolTipSaveBits", "Qt5QWindowToolTip", "tooltips_class32", "SysShadow"] {
+            assert!(tray_decoration(class));
+        }
+        assert!(!tray_decoration("Qt6121QWindowPopupDropShadowSaveBits"));
+    }
+
+    // 在独立 Qt 进程创建真实菜单。只对这个子进程挂钩，不向桌面注入输入。
+    #[test]
+    #[ignore = "需要交互式 Windows 桌面和安装 PySide6-Essentials 的 Python"]
+    fn live_qt_tray_anchor() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        use windows::Win32::UI::HiDpi::*;
+        unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+        let screens = crate::view::displays();
+        assert!(!screens.is_empty());
+        for s in screens {
+            let work = crate::view::work_of(s.mon).unwrap();
+            let x = (work.left + work.right) / 2;
+            let y = work.top;
+            let a = Anchor { bar: rc(work.left, y, work.right, y + 40), x, low: false, scale: s.dpi };
+            let mut child = Command::new("python")
+                .args(["-B", "tests/tray_qt.py", "--probe", &(x + 8).to_string(), &(y + 20).to_string()])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "READY");
+            watch(child.id(), Some((x, y + 20)), false, Some(a));
+            writeln!(child.stdin.take().unwrap(), "go").unwrap();
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed() < Duration::from_secs(3) && child.try_wait().unwrap().is_none() {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&msg); }
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            stop();
+            assert!(child.wait().unwrap().success());
+            let result = lines.next().unwrap().unwrap();
+            let dims: Vec<i32> = result.strip_prefix("RECT ").unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+            println!("Qt menu {result}, scale {}", s.dpi);
+            assert_eq!(Some((dims[0], dims[1])), a.position(rc(0, 0, dims[2], dims[3]), work));
+        }
     }
 
     // 只用测试进程自己的透明窗口，走实际 WinEvent 钩子。覆盖同进程无关窗口与二级菜单。
