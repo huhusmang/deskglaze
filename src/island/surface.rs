@@ -341,14 +341,20 @@ fn seek_style(body: &[canvas::Op], [x, y, w, h]: [f32; 4]) -> Option<SeekStyle> 
 
 pub(super) fn draw_seek(g: &Gfx, body: &[canvas::Op], rect: [f32; 4], q: R,
     preview: Option<f32>, hover: Option<SeekHover>, base: C, accent: C) -> Option<SeekTip> {
-    let (duration, position) = media::get(|n| (n.dur, n.position())).filter(|(d, _)| *d > 0. && d.is_finite())?;
+    // 气泡跟随鼠标，时间和拖动中的圆点都只预览播放器能到达的位置。
+    let (progress, preview, seconds) = media::get(|n| {
+        let preview = preview.and_then(|p| n.seek_target(p as f64)).map(|t| t.fraction);
+        let seconds = hover.and_then(|h| n.seek_target(h.at as f64)).map(|t| t.position);
+        if preview.is_none() && seconds.is_none() { return None; }
+        Some(((n.position() / n.dur) as f32, preview, seconds))
+    })??;
     let style = seek_style(body, rect);
     let known = style.is_some();
     let style = style.unwrap_or(SeekStyle {
         offset: (q.h / 2.).round() - 2., height: 4., radius: 2.,
-        bg: rgba(0xFFFFFF, 0.20), fg: accent, filled: q.w * (position / duration) as f32,
+        bg: rgba(0xFFFFFF, 0.20), fg: accent, filled: q.w * progress,
     });
-    // 悬浮时圆点对齐插件画出的进度，只有按下后才跟随鼠标。
+    // 仅悬浮时圆点仍对齐插件画出的播放进度。
     let filled = preview.map_or(style.filled.min(q.w), |p| q.w * p);
     let cy = q.y + style.offset + style.height / 2.;
     let alpha = hover.map_or(0., SeekHover::alpha);
@@ -367,7 +373,7 @@ pub(super) fn draw_seek(g: &Gfx, body: &[canvas::Op], rect: [f32; 4], q: R,
     g.circle(cx, cy + 1., radius + 1.5, rgba(0, 0.15 * alpha));
     g.circle(cx, cy + 0.5, radius + 0.6, rgba(0, 0.24 * alpha));
     g.circle(cx, cy, radius, rgba(0xFFFFFF, alpha));
-    Some(SeekTip { x: q.x + q.w * hover.at, y: cy, seconds: duration * hover.at as f64, alpha })
+    Some(SeekTip { x: q.x + q.w * hover.at, y: cy, seconds: seconds?, alpha })
 }
 
 #[cfg(test)]

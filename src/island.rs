@@ -405,6 +405,8 @@ pub struct Island {
     full: (f32, f32),
     /// 音乐条的位置（窗口内逻辑坐标）；live 时由单独的小图层绘制，岛本身不用跟着每帧重画
     pub eq: Option<R>,
+    /// 气泡压住音柱时改在岛内绘制，记录最近一帧的时间以限制整岛重绘频率。
+    pub(crate) inline_meter_at: Option<Instant>,
     /// 按下时的进度条。插件换帧会暂时清空命中区域，拖动期间仍按原范围计算。
     drag: Option<R>,
     /// 松手时的进度只保留到插件交回新画面。
@@ -461,7 +463,7 @@ impl Island {
     }
     pub fn new(scale: f32, glass: Option<&Gfx>) -> windows::core::Result<Island> {
         let surf = Self::surface(scale, glass)?;
-        Ok(Island { surf, frosted: glass.is_some(), go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, seek_hover: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
+        Ok(Island { surf, frosted: glass.is_some(), go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, inline_meter_at: None, drag: None, released_seek: None, seek_hover: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -471,6 +473,7 @@ impl Island {
     /// 画布重建时释放设备相关的图像
     pub fn forget_resources(&mut self) {
         self.set_seek_hover(None);
+        self.inline_meter_at = None;
         self.resources = Default::default();
         self.motion_layer = None;
         self.preview_bmp = None;
@@ -1130,6 +1133,7 @@ impl App {
                 i.tween = None;
                 i.vel = (0.,0.);
                 i.eq = None;
+                i.inline_meter_at = None;
             }
         }
         let frost = want && self.isle_opt("material") == 3;
@@ -2786,6 +2790,7 @@ impl App {
         let drag = i.seek_fraction();
         let preview = drag.or(i.released_seek);
         let mut seek_hover = None;
+        let mut inline_meter = false;
         // 只有一处能每帧跳动，并排时其余的停在这一刻
         let beats = |g: &Gfx, q: R, color: C| {
             let first = eq.get().is_none();
@@ -3210,7 +3215,8 @@ impl App {
                     // 音柱通常是独立的顶层窗口。与气泡相交时暂时画回岛内。
                     if let Some(meter) = eq.get().filter(|m| m.x < q.x + q.w && m.x + m.w > q.x
                         && m.y < q.y + q.h && m.y + m.h > q.y) {
-                        eq.set(None);
+                        // 保留 eq，让音频采样继续；只暂停独立窗口的绘制。
+                        inline_meter = true;
                         if live { bars(g, meter, &level, beat_color.get()); }
                     }
                     tip.paint(g, q, show * turn);
@@ -3222,6 +3228,7 @@ impl App {
         if presented {
             (i.hits, i.acts) = (hits, acts);
             i.set_seek_hover(seek_hover);
+            i.inline_meter_at = inline_meter.then(Instant::now);
         }
         let seek_fading = i.seek_hover.is_some_and(|h| !h.active());
         // Keep the meter subscription while resizing. The overlay itself is suppressed by beat_tick.

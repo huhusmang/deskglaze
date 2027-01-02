@@ -212,6 +212,12 @@ impl Timeline {
     }
 }
 
+pub(crate) struct SeekTarget {
+    pub position: f64,
+    pub fraction: f32,
+    ticks: i64,
+}
+
 #[derive(PartialEq)]
 struct Seek {
     app: String,
@@ -325,13 +331,20 @@ impl Now {
         advertised && self.local.is_none() && !self.seek_rejected && self.dur > 0.
     }
 
-    fn seek_request(&self, fraction: f64) -> Option<Seek> {
-        if !self.seek || self.dur <= 0. || !fraction.is_finite() { return None; }
+    /// 预览和提交共用播放器允许的跳转区间。界面从零计时，系统使用绝对时间。
+    pub(crate) fn seek_target(&self, fraction: f64) -> Option<SeekTarget> {
+        if !self.seek || self.dur <= 0. || !self.dur.is_finite() || !fraction.is_finite() { return None; }
         let t = self.timeline;
         let raw = t.start + self.dur * fraction.clamp(0., 1.);
         let pos = if t.max > t.min { raw.clamp(t.min, t.max) } else { raw };
+        let position = pos - t.start;
+        Some(SeekTarget { position, fraction: (position / self.dur) as f32, ticks: (pos * 1e7).round() as i64 })
+    }
+
+    fn seek_request(&self, fraction: f64) -> Option<Seek> {
+        let target = self.seek_target(fraction)?;
         Some(Seek { app: self.app.clone(), title: self.title.clone(), artist: self.artist.clone(),
-            position: pos - t.start, ticks: (pos * 1e7).round() as i64 })
+            position: target.position, ticks: target.ticks })
     }
 
     fn finish_seek(&mut self, request: &Seek, accepted: bool) {
@@ -1054,6 +1067,22 @@ mod tests {
         assert_eq!(Timeline::read(0., i64::MAX as f64 / 1e7, 0., 0.).duration, 0.);
         assert_eq!(Timeline::read(0., 200., 0., 100.).duration, 200.);
         assert!(n.seek_request(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn seek_preview_and_request_share_the_reachable_position() {
+        let timeline = Timeline::read(10., 210., 30., 110.);
+        let n = Now { timeline, dur: timeline.duration, seek: true, ..Default::default() };
+        for (pointer, seconds, thumb, ticks) in [
+            (0., 20., 0.1, 300_000_000),
+            (0.25, 50., 0.25, 600_000_000),
+            (0.75, 100., 0.5, 1_100_000_000),
+        ] {
+            let target = n.seek_target(pointer).unwrap();
+            let request = n.seek_request(pointer).unwrap();
+            assert_eq!((target.position, target.fraction), (seconds, thumb));
+            assert_eq!((request.position, request.ticks), (seconds, ticks));
+        }
     }
 
     #[test]

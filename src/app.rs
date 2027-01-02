@@ -90,6 +90,13 @@ const BEAT: std::time::Duration = std::time::Duration::from_millis(12);
 fn live_meter(playing: bool, saver: bool, full: bool, game_first: bool, bar: bool, island: bool) -> bool {
     playing && !saver && (island || (!full && !game_first && bar))
 }
+// 时间气泡与音柱重叠时，跟随已有的采样节拍刷新整岛，最多约 30 帧/秒。
+fn meter_frame(rect: Option<R>, inline_age: Option<std::time::Duration>, beating: bool) -> (Option<R>, bool) {
+    match (rect, inline_age) {
+        (Some(_), Some(age)) => (None, !beating || age.as_millis() >= 33),
+        _ => (rect.filter(|_| beating), false),
+    }
+}
 fn plugin_audio_paused(screen_on: bool, saver: bool, full: bool, game_first: bool) -> bool {
     !screen_on || saver || full || game_first
 }
@@ -1680,7 +1687,8 @@ impl App {
         }
         let Some(i) = &mut self.island else { self.eq2 = None; return };
         let vol = i.beat_c;
-        let at = i.eq.filter(|_| self.beating && i.surf.shown.get() && !i.moving());
+        let rect = i.eq.filter(|_| i.surf.shown.get() && !i.moving());
+        let (at, redraw) = meter_frame(rect, i.inline_meter_at.map(|t| t.elapsed()), self.beating);
         let was = std::mem::replace(&mut i.live, at.is_some());
         let (x, y) = (i.surf.x, i.surf.y);
         match at {
@@ -1694,7 +1702,10 @@ impl App {
                 // 小图层已经画好，岛上那份擦掉
                 if !was { self.island_draw(); self.isle_top(); }
             }
-            None => { if was { self.island_draw(); } if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.show(false); } }
+            None => {
+                if let Some(q) = self.eq2.as_ref().filter(|q| q.shown.get()) { q.show(false); }
+                if was || redraw { self.island_draw(); }
+            }
         }
     }
 
@@ -4245,6 +4256,19 @@ mod tests {
         assert_eq!(p5.pending.get(&key), Some(&vec![toolbar, sensor]));
     }
 
+    #[test]
+    fn covered_meter_redraws_inline_at_limited_rate_and_resumes_overlay() {
+        use super::meter_frame;
+        use crate::gfx::R;
+        use std::time::Duration;
+        let r = Some(R::new(247., 86., 19., 20.));
+        assert_eq!(meter_frame(r, None, true), (r, false));
+        assert_eq!(meter_frame(r, Some(Duration::from_millis(16)), true), (None, false));
+        assert_eq!(meter_frame(r, Some(Duration::from_millis(33)), true), (None, true));
+        assert_eq!(meter_frame(r, Some(Duration::ZERO), false), (None, true));
+        assert_eq!(meter_frame(None, Some(Duration::from_secs(1)), true), (None, false));
+        assert_eq!(meter_frame(r, None, false), (None, false));
+    }
     #[test]
     fn game_meter_only_follows_visible_island() {
         for full in [false, true] {

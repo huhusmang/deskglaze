@@ -2431,18 +2431,19 @@ pub fn run() {
                     a.island_update();
                 });
                 pump(900);
-                let mut point = (0, 0);
+                let mut track = None;
                 with(|a| {
                     let i = a.island.as_ref().unwrap();
                     let q = i.hits.iter().find(|h| h.1 == island::Do::Seek).expect("视频进度条").0;
-                    let h = i.surf.hwnd.0 as isize;
-                    let scale = a.scale;
-                    let x = |v: f32| ((q.x + q.w * v) * scale).round() as i32;
-                    let y = ((q.y + q.h / 2.) * scale).round() as i32;
-                    let save = |a: &app::App, name| {
-                        a.island.as_ref().unwrap().surf.save(&out.join(format!("seek-{name}-island.bmp")));
-                    };
-                    point = (x(0.5), y);
+                    track = Some((q, i.surf.hwnd.0 as isize, a.scale));
+                });
+                let (q, h, scale) = track.unwrap();
+                let x = |v: f32| ((q.x + q.w * v) * scale).round() as i32;
+                let y = ((q.y + q.h / 2.) * scale).round() as i32;
+                let save = |a: &app::App, name| {
+                    a.island.as_ref().unwrap().surf.save(&out.join(format!("seek-{name}-island.bmp")));
+                };
+                with(|a| {
                     save(a, "idle");
                     for (name, at) in [("start", 0.005), ("hover", 0.5), ("end", 0.995)] {
                         a.island_move(x(at), y);
@@ -2453,8 +2454,15 @@ pub fn run() {
                     a.island_leave();
                     assert_eq!(settings::cursor(h), IDC_ARROW);
                     a.island_down(0, x(0.4), y);
-                    unsafe { let _ = ReleaseCapture(); }
-                    a.island_cancel_seek();
+                    assert!(a.island.as_ref().unwrap().seek_fraction().is_some());
+                });
+                // 释放时让 WM_CAPTURECHANGED 走真实的窗口消息和事件分发路径。
+                unsafe {
+                    assert_eq!(GetCapture().0 as isize, h);
+                    ReleaseCapture().unwrap();
+                }
+                pump(50);
+                with(|a| {
                     assert!(a.island.as_ref().unwrap().seek_fraction().is_none());
                     assert_eq!(media::get(|n| n.position()), Some(1482.));
                     assert_eq!(settings::cursor(h), IDC_ARROW);
@@ -2473,7 +2481,7 @@ pub fn run() {
                 media::fake_video(false);
                 pump(700);
                 with(|a| {
-                    a.island_move(point.0, point.1);
+                    a.island_move(x(0.5), y);
                     let i = a.island.as_ref().unwrap();
                     assert!(!i.hits.iter().any(|h| h.1 == island::Do::Seek));
                     assert_eq!(settings::cursor(i.surf.hwnd.0 as isize), IDC_ARROW);
