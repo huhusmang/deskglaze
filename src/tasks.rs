@@ -1445,7 +1445,7 @@ static NEXT_CLIP_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static CLIP_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static CLIP_IMG_HIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static COPY_IMG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-// 清空历史、换提供者、关闭图片记录以及新的写入均会递增 COPY_IMG_GEN。
+// 回写单独计代。清除未固定记录时，固定图片的回写和失败重试仍然有效。
 struct FailedClipImg {
     copy_gen: u64,
     post_seq: u32,
@@ -1471,13 +1471,15 @@ pub fn current_clip_img_gen() -> u64 {
     CLIP_IMG_HIST_GEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// 仅取消排队与在途的图片历史采集/解码及待重试图片回写（关闭图片记录开关时调用，保留文字历史）
-pub fn clear_clip_img_tasks() {
-    CLIP_IMG_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+fn cancel_image_copy() {
     COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut slot) = FAILED_CLIP_IMG.lock() {
         *slot = None;
     }
+}
+
+fn clear_clip_img_captures() {
+    CLIP_IMG_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(pair) = IMG_DECODE_QUEUE.get() {
         if let Ok(mut q) = pair.0.lock() {
             q.clear();
@@ -1488,10 +1490,20 @@ pub fn clear_clip_img_tasks() {
     }
 }
 
-pub fn bump_clip_hist_gen() -> u64 {
+/// 关闭图片记录时保留文字历史，取消图片采集和回写。
+pub fn clear_clip_img_tasks() {
+    cancel_image_copy();
+    clear_clip_img_captures();
+}
+
+/// 清空历史总是取消旧采集。仅当回写仍属于保留的固定项时，允许该次复制继续完成。
+pub fn bump_clip_hist_gen(keep_image_copy: Option<u64>) -> u64 {
+    if keep_image_copy != Some(COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst)) {
+        cancel_image_copy();
+        cancel_pending_paste();
+    }
     let g = CLIP_HIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    cancel_pending_paste();
-    clear_clip_img_tasks();
+    clear_clip_img_captures();
     clear_shared_clip_image_cache();
     if let Ok(mut q) = READY_CLIPS.lock() {
         q.retain(|item| item.want_link && matches!(item.payload, ReadyClipPayload::Text(_)));
@@ -2097,13 +2109,9 @@ enum WriteImgResult {
 /// 在后台线程中将内存 PNG 1:1 解码为 32 位 CF_DIB 并双格式写回剪贴板；
 /// 写前及 OpenClipboard 加锁后紧接 EmptyClipboard 之前双重核对代次与 expected_seq，避免覆盖外部应用新复制的内容；
 /// 若 EmptyClipboard 之后双格式写失败，在持锁状态下记录 post_seq，避免被自身的序号递增误吞失败提示。
-fn write_image_clip_sync(png: &[u8], my_gen: u64, my_hist_gen: u64, my_img_gen: u64, expected_seq: u32) -> WriteImgResult {
+fn write_image_clip_sync(png: &[u8], my_gen: u64, expected_seq: u32) -> WriteImgResult {
     use windows::Win32::System::{DataExchange::*, Memory::*};
-    let valid = || {
-        COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen
-            && current_clip_hist_gen() == my_hist_gen
-            && current_clip_img_gen() == my_img_gen
-    };
+    let valid = || COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen;
     if !valid() || clip_seq() != expected_seq { return WriteImgResult::Superseded; }
     let Some(clean_len) = png_length(png) else { return WriteImgResult::Failed { post_seq: expected_seq } };
     let png = &png[..clean_len];
@@ -2178,23 +2186,17 @@ pub fn take_failed_clip_img() -> Option<std::sync::Arc<Vec<u8>>> {
 }
 
 /// 异步在后台线程 1:1 解码图片、构造 DIB 并写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
-pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND, paste: Option<PasteTarget>) {
+pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND, paste: Option<PasteTarget>) -> u64 {
     // 在解码前锁定粘贴代次。后续 Win+V 会话即使尚未写剪贴板，也能取消本次粘贴。
     let paste_gen = PASTE_REQ_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let expected_seq = clip_seq();
-    let my_hist_gen = current_clip_hist_gen();
-    let my_img_gen = current_clip_img_gen();
     let my_gen = COPY_IMG_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let ui = ctl.0 as isize;
     let _ = std::thread::Builder::new().name("clip-copy".into()).stack_size(256 * 1024).spawn(move || unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let written = write_image_clip_sync(&png, my_gen, my_hist_gen, my_img_gen, expected_seq);
+        let written = write_image_clip_sync(&png, my_gen, expected_seq);
         if com.is_ok() { CoUninitialize(); }
-        let still_valid = || {
-            COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen
-                && current_clip_hist_gen() == my_hist_gen
-                && current_clip_img_gen() == my_img_gen
-        };
+        let still_valid = || COPY_IMG_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen;
         if !still_valid() { return; }
         match written {
             WriteImgResult::Written(seq) => {
@@ -2222,6 +2224,7 @@ pub fn copy_image_async(png: std::sync::Arc<Vec<u8>>, ctl: HWND, paste: Option<P
             }
         }
     });
+    my_gen
 }
 
 pub fn cancel_preview_decode() {
@@ -5641,12 +5644,12 @@ mod prog_tests {
         let good_dib = bgra_to_dib(2, 2, &[0xFFu8; 2 * 2 * 4]).expect("good dib");
         assert!(parse_dib_header(&good_dib).is_some());
 
-        // 情况 F：bump_clip_hist_gen 与 clear_clip_img_tasks 均作废 COPY_IMG_GEN、CLIP_IMG_HIST_GEN 并清空 FAILED_CLIP_IMG
+        // 情况 F：彻底清空与关闭图片记录均作废 COPY_IMG_GEN、CLIP_IMG_HIST_GEN 并清空 FAILED_CLIP_IMG
         let gen0 = COPY_IMG_GEN.load(Ordering::SeqCst);
         let old_img = current_clip_img_gen();
         let failure = || FailedClipImg { copy_gen: gen0, post_seq: clip_seq(), png: Arc::new(vec![1, 2, 3]) };
         *FAILED_CLIP_IMG.lock().unwrap() = Some(failure());
-        let _ = bump_clip_hist_gen();
+        let _ = bump_clip_hist_gen(None);
         assert_ne!(COPY_IMG_GEN.load(Ordering::SeqCst), gen0);
         assert_ne!(current_clip_img_gen(), old_img);
         assert!(take_failed_clip_img().is_none());
@@ -5846,6 +5849,29 @@ mod prog_tests {
         assert!(!paste_is_current(81, 82, 3, 3));
         assert!(!paste_is_current(81, 81, 3, 4));
         assert!(!paste_is_current(0, 0, 3, 3));
+    }
+
+    #[test]
+    fn clearing_history_keeps_only_the_current_pinned_image_write() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serial = SEQ_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let copy = COPY_IMG_GEN.load(SeqCst);
+        let history = current_clip_hist_gen();
+        let images = current_clip_img_gen();
+        *FAILED_CLIP_IMG.lock().unwrap() = Some(FailedClipImg {
+            copy_gen: copy, post_seq: 0, png: std::sync::Arc::new(vec![42]),
+        });
+        bump_clip_hist_gen(Some(copy));
+        assert_ne!(current_clip_hist_gen(), history);
+        assert_ne!(current_clip_img_gen(), images);
+        assert_eq!(COPY_IMG_GEN.load(SeqCst), copy);
+        assert!(FAILED_CLIP_IMG.lock().unwrap().as_ref().is_some_and(|f| f.copy_gen == copy));
+
+        // 后一次复制已替换旧请求，不能用固定项的过时代次保留这次回写。
+        let newer = COPY_IMG_GEN.fetch_add(1, SeqCst) + 1;
+        bump_clip_hist_gen(Some(copy));
+        assert_ne!(COPY_IMG_GEN.load(SeqCst), newer);
+        assert!(FAILED_CLIP_IMG.lock().unwrap().is_none());
     }
 
     #[test]

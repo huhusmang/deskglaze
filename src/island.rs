@@ -61,7 +61,7 @@ const RED: u32 = 0xFF453A;
 /// 岛上的操作
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Do { Media(u8), Timer(u32), Add(u32), Pause, Stop, Watch, WatchStop, Page(A), Browse, /** 收起时并排显示的一段：停留或点击都展开它 */ Side(A), Focus(isize), File(usize), CopyFiles, ClearFiles, Clip(usize), ClearClips, Shot, Go, /** 固定展开 */ Keep, Prefs, UpdateProvider, /** 切到播放器窗口 */ Player, Seek, Mute, Quick(u8), /** 插件页里的按钮，见 Island::acts */ El(usize), /** 打开插件自己的面板 */ Panel(usize),
-    /** 列表往前、往后翻一页 */ Leaf(bool), /** 只从中转站拿走，不动原文件 */ Unfile(usize), /** 勾选文件 */ Mark(usize), /** 撤销清空 */ Unclear,
+    /** 列表翻页偏移量 */ Leaf(isize), /** 只从中转站拿走，不动原文件 */ Unfile(usize), /** 勾选文件 */ Mark(usize), /** 撤销清空 */ Unclear,
     /** 换一种写法复制，或者打开 */ ClipDo(usize), ClipPin(usize), ClipDel(usize), /** 重试刚才没复制成功的 */ Again,
     /** 用新的倒计时换掉正在走的 */ Swap, /** 不动正在走的倒计时 */ Nah, /** 自定义时长加减 */ Mins(bool),
     /** 删除通知页上指定的一条或本页全部 */ RemoveNotes(Option<usize>),
@@ -268,6 +268,8 @@ pub struct Isle {
     gone: Vec<String>,
     /// 没复制成功的文字或图片
     again: Option<ClipRetry>,
+    /// 最近一次图片回写的条目 ID 和复制代次。清空时以当时的固定状态为准。
+    image_copy: Option<(u64, u64)>,
     /// 全屏/游戏期间暂存的纯图片剪贴板序号：(seq, order, hist_gen, img_gen)
     pending_clip_img: Option<(u32, u64, u64, u64)>,
     /// 当前是否由 Win+V 呼出（选条自动粘贴、点岛外或 Esc 收起）
@@ -320,13 +322,31 @@ impl Isle {
     fn left(&self) -> Option<f32> { self.timer.map(|t| t.2.unwrap_or_else(|| t.0.saturating_duration_since(Instant::now()).as_secs_f32())) }
     fn passed(&self) -> Option<f32> { self.watch.map(|w| w.0 + w.1.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0)) }
     fn running(&self) -> bool { self.timer.is_some_and(|t| t.2.is_none()) || self.watch.is_some_and(|w| w.1.is_some()) }
+
+    fn pinned_image_copy(&self) -> Option<u64> {
+        let (id, generation) = self.image_copy?;
+        self.clips.iter().any(|c| c.pin && c.id == id).then_some(generation)
+    }
+
+    fn retain_pinned_clips(&mut self) -> usize {
+        self.pending_clip_img = None;
+        self.win_v_pending_pick = None;
+        let before = self.clips.len();
+        self.clips.retain(|c| c.pin);
+        let removed = before - self.clips.len();
+        if removed > 0 {
+            self.leaf = smart::leaf(self.clips.len(), CLIP_PAGE, self.leaf).1;
+            self.again = self.again.take().filter(|retry| self.clips.iter().any(|c| match retry {
+                ClipRetry::Text(t) => c.image.is_none() && c.text == *t,
+                ClipRetry::Image(png) => c.image.as_ref().is_some_and(|img| std::sync::Arc::ptr_eq(&img.png, png)),
+            }));
+        }
+        removed
+    }
 }
 
-/// 清除未固定剪贴板条目并保留所有已固定项；返回被移除的条数
-fn retain_pinned_clips(clips: &mut Vec<Clip>) -> usize {
-    let before = clips.len();
-    clips.retain(|c| c.pin);
-    before - clips.len()
+fn clear_clips_target(clips: &[Clip]) -> u64 {
+    hash_press_key(clips.iter().filter(|c| !c.pin).map(|c| c.id).collect::<Vec<_>>())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -348,6 +368,7 @@ fn needs_press_target(d: Do) -> bool {
             | Do::ClipDo(_)
             | Do::ClipPin(_)
             | Do::ClipDel(_)
+            | Do::ClearClips
             | Do::RemoveNotes(_)
             | Do::Out(_)
             | Do::Who(_)
@@ -409,6 +430,7 @@ fn island_press_snapshot(
         Do::Clip(k) | Do::ClipDo(k) | Do::ClipPin(k) | Do::ClipDel(k) => {
             isle.clips.get(k).map(|c| c.id)
         }
+        Do::ClearClips => Some(clear_clips_target(&isle.clips)),
         Do::RemoveNotes(Some(k)) => isle.notes.1.get(k).map(|(n, _)| {
             hash_press_key((n.id, n.time, &n.aumid, &n.title, &n.body))
         }),
@@ -505,6 +527,15 @@ enum WheelAction {
     SwitchTab(bool),
     TurnLeaf(bool),
     Ignore,
+}
+
+/// 高精度滚轮会把一格拆成多次消息。只在同一区域、同一方向累积，音量仍使用原始增量。
+fn wheel_offset(pending: &mut Option<(WheelAction, i32)>, action: WheelAction, delta: i32) -> isize {
+    let prev = pending.take().filter(|(a, _)| *a == action).map_or(0, |(_, rest)| rest);
+    if matches!(action, WheelAction::Volume | WheelAction::Ignore) { return 0; }
+    let total = prev.saturating_add(delta);
+    if total % 120 != 0 { *pending = Some((action, total % 120)); }
+    -(total / 120) as isize
 }
 
 fn island_wheel_action(
@@ -622,6 +653,7 @@ pub struct Island {
     /// 展开态顶部标签行与实际内容区（窗口内逻辑坐标），供滚轮分区判定
     nav_strip: R,
     body_region: R,
+    wheel: Option<(WheelAction, i32)>,
     /// 按下主键时的命中快照（附带剪贴板条目 ID），松手时校验身份一致，防止异步翻页或新剪贴板项到达导致跨帧误触
     press: Option<IslandPress>,
     /// 最近一次真正提交到屏幕的 flash / tip 身份哈希，与 hits 保持同帧一致
@@ -663,7 +695,7 @@ impl Island {
     }
     pub fn new(scale: f32, glass: Option<&Gfx>) -> windows::core::Result<Island> {
         let surf = Self::surface(scale, glass)?;
-        Ok(Island { surf, frosted: glass.is_some(), go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, nav_strip: R::default(), body_region: R::default(), press: None, presented_flash: None, presented_tip: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
+        Ok(Island { surf, frosted: glass.is_some(), go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, nav_strip: R::default(), body_region: R::default(), wheel: None, press: None, presented_flash: None, presented_tip: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -1294,7 +1326,7 @@ impl App {
             self.reset_notices();
             // Preserve publisher activities, timers and the user's file shelf. A new
             // provider never inherits a previous provider's input or clipboard history.
-            tasks::bump_clip_hist_gen();
+            tasks::bump_clip_hist_gen(None);
             self.isle.clips.clear();
             self.isle.again = None;
             self.isle.pending_clip_img = None;
@@ -1322,6 +1354,7 @@ impl App {
                 i.hits.clear();
                 i.nav_strip = R::default();
                 i.body_region = R::default();
+                i.wheel = None;
                 i.press = None;
                 i.presented_flash = None;
                 i.presented_tip = None;
@@ -1373,7 +1406,7 @@ impl App {
         self.sync_headsets();
         self.sync_notices();
         if !self.feat("hist") {
-            tasks::bump_clip_hist_gen();
+            tasks::bump_clip_hist_gen(None);
             self.isle.clips.clear();
             self.isle.again = None;
             self.isle.pending_clip_img = None;
@@ -1433,7 +1466,7 @@ impl App {
     /// 清除已经失效的剪贴板列表命中区，避免重绘失败后旧坐标点击误操作新数组索引
     fn invalidate_clip_hits(&mut self) {
         if let Some(i) = &mut self.island {
-            i.hits.retain(|h| !matches!(h.1, Do::Clip(_) | Do::ClipDo(_) | Do::ClipPin(_) | Do::ClipDel(_)));
+            i.hits.retain(|h| !matches!(h.1, Do::Clip(_) | Do::ClipDo(_) | Do::ClipPin(_) | Do::ClipDel(_) | Do::ClearClips));
         }
     }
 
@@ -1713,7 +1746,7 @@ impl App {
     pub fn leaf_win_v_clips(&mut self, next: bool) {
         if self.away() { return self.home(|a| a.leaf_win_v_clips(next)); }
         if !self.isle.win_v_mode || !self.island_winv_ready() || !self.island.as_ref().is_some_and(|i| i.open) || self.stage().0 != A::Clips { return; }
-        self.isle_do(Do::Leaf(next));
+        self.isle_do(Do::Leaf(if next { 1 } else { -1 }));
     }
 
     #[cfg(feature = "shot")]
@@ -1955,6 +1988,7 @@ impl App {
         if let Some(i) = &mut self.island {
             if i.requested != Some((page, i.open)) {
                 let was_open = i.requested.is_some_and(|(_, open)| open);
+                if was_open != i.open || matches!(i.wheel, Some((WheelAction::TurnLeaf(_), _))) { i.wheel = None; }
                 i.resizing_page = was_open && i.open && i.cur.1 > line_box.1;
                 // No stale hit targets while waiting. Never delay native drop feedback.
                 // 首次展开也保留紧凑画面，给插件与切页相同的 40ms 回传布局。绝不阻塞消息循环。
@@ -2150,8 +2184,12 @@ impl App {
         self.isle_failed(Do::Again);
     }
     /// 异步将图片 1:1 写回剪贴板，结果通过 NOTE_CLIP_COPIED / NOTE_CLIP_COPY_FAIL 回报界面线程
-    fn isle_copy_image(&mut self, png: std::sync::Arc<Vec<u8>>) {
-        tasks::copy_image_async(png, self.ctl, None);
+    fn isle_copy_image(&mut self, png: std::sync::Arc<Vec<u8>>, paste: Option<tasks::PasteTarget>) {
+        let source = self.isle.clips.iter().find(|c| {
+            c.image.as_ref().is_some_and(|img| std::sync::Arc::ptr_eq(&img.png, &png))
+        }).map(|c| c.id);
+        let generation = tasks::copy_image_async(png, self.ctl, paste);
+        self.isle.image_copy = source.map(|id| (id, generation));
     }
     /// 后台图片写回剪贴板失败后，在界面线程弹出可重试提示
     pub fn isle_clip_copy_failed(&mut self) {
@@ -2591,10 +2629,12 @@ impl App {
                 self.isle_show();
                 self.sync_winv_open_state();
             }
-            Do::Leaf(next) => {
+            Do::Leaf(offset) => {
                 let (n, per) = self.isle_leaf_metrics(self.stage().0).unwrap_or((self.isle.jobs.len() + self.isle.past.len(), JOB_PAGE));
                 let (_, at, all) = smart::leaf(n, per, self.isle.leaf);
-                self.isle.leaf = if next { (at + 1).min(all - 1) } else { at.saturating_sub(1) };
+                let to = at.saturating_add_signed(offset).min(all - 1);
+                if to == self.isle.leaf { return; }
+                self.isle.leaf = to;
                 self.isle_preview_hide();
                 self.isle.win_v_pending_pick = None;
             }
@@ -2724,7 +2764,7 @@ impl App {
                 return match item {
                     ClipRetry::Image(png) => {
                         if win_v { self.close_win_v_clips(); }
-                        tasks::copy_image_async(png, self.ctl, paste);
+                        self.isle_copy_image(png, paste);
                     }
                     ClipRetry::Text(t) if win_v => {
                         let Some(seq) = tasks::copy_text_seq(&t) else {
@@ -2771,13 +2811,14 @@ impl App {
             Do::Again => {
                 match s.again.take() {
                     Some(ClipRetry::Text(t)) => self.isle_copy(t, t!("island.copied")),
-                    Some(ClipRetry::Image(png)) => self.isle_copy_image(png),
+                    Some(ClipRetry::Image(png)) => self.isle_copy_image(png, None),
                     None => {}
                 }
                 return;
             }
             Do::ClearClips => {
-                if !s.clips.iter().any(|c| !c.pin) {
+                tasks::bump_clip_hist_gen(s.pinned_image_copy());
+                if s.retain_pinned_clips() == 0 {
                     let has_retry_tip = s.again.is_some()
                         && self.island.as_ref().is_some_and(|i| {
                             matches!(
@@ -2790,11 +2831,6 @@ impl App {
                     }
                     return;
                 }
-                tasks::bump_clip_hist_gen();
-                s.again = None;
-                s.win_v_pending_pick = None;
-                retain_pinned_clips(&mut s.clips);
-                s.leaf = smart::leaf(s.clips.len(), CLIP_PAGE, s.leaf).1;
                 self.invalidate_clip_hits();
                 self.isle_preview_hide();
             },
@@ -2937,6 +2973,7 @@ impl App {
             i.body_region = R::default();
             i.presented_flash = None;
             i.presented_tip = None;
+            i.wheel = None;
             i.press = None;
             i.grab = None;
             if i.surf.shown.get() { i.surf.show(false); }
@@ -3540,6 +3577,7 @@ impl App {
         let page = self.stage().0;
         let Some(i) = &mut self.island else { return };
         let m = i.surf.to_logical(x, y);
+        i.wheel = None;
         if b == 0 { i.press = None; }
         if let Some((q, _)) = i.hits.iter().rfind(|h| h.0.has(m.0, m.1)).filter(|h| b == 0 && h.1 == Do::Vol) {
             let k = seek_at(*q, m.0);
@@ -3667,6 +3705,7 @@ impl App {
         let Some(i) = &mut self.island else { return };
         if i.drag.is_some() || i.slide.is_some() { return; }
         i.mouse = None;
+        i.wheel = None;
         i.press = None;
         i.grab = None;
         let leave = i.motion.leave;
@@ -3762,25 +3801,23 @@ impl App {
         };
         let over_vol = i.open && mouse.is_some_and(|m| i.hits.iter().any(|h| h.1 == Do::Vol && h.0.has(m.0, m.1)));
         let metrics = self.isle_leaf_metrics(page);
-        match island_wheel_action(i.open, mouse, over_vol, i.nav_strip, i.body_region, metrics.is_some(), d) {
+        let action = island_wheel_action(i.open, mouse, over_vol, i.nav_strip, i.body_region, metrics.is_some(), d);
+        let Some(i) = &mut self.island else { return };
+        let offset = wheel_offset(&mut i.wheel, action, d);
+        match action {
             WheelAction::Volume => {
                 let v = self.st.vol.map_or(0.0, |v| v.0);
                 self.isle_vol(v + d as f32 / 120.0 * 0.02);
             }
-            WheelAction::SwitchTab(next) => {
+            WheelAction::SwitchTab(_) if offset != 0 => {
                 let v = self.turn();
                 if v.is_empty() { return; }
                 let k = v.iter().position(|a| *a == page).unwrap_or(0);
-                self.isle_do(Do::Page(v[if next { (k + 1) % v.len() } else { (k + v.len() - 1) % v.len() }]));
+                let next = (k as isize + offset).rem_euclid(v.len() as isize) as usize;
+                if next != k { self.isle_do(Do::Page(v[next])); }
             }
-            WheelAction::TurnLeaf(next) => {
-                let Some((n, per)) = metrics else { return };
-                let (_, at, all) = smart::leaf(n, per, self.isle.leaf);
-                if all > 1 && ((next && at + 1 < all) || (!next && at > 0)) {
-                    self.isle_do(Do::Leaf(next));
-                }
-            }
-            WheelAction::Ignore => {}
+            WheelAction::TurnLeaf(_) if offset != 0 => self.isle_do(Do::Leaf(offset)),
+            _ => {}
         }
     }
     pub fn is_isle(&self, h: isize) -> bool { self.island.as_ref().is_some_and(|i| i.surf.hwnd.0 as isize == h) }
@@ -4172,10 +4209,58 @@ mod tests {
     fn clear_clips_preserves_pinned_items() {
         let mut clips = vec![Clip::new("pinned".into()), Clip::new("a".into()), Clip::new("b".into())];
         clips[0].pin = true;
-        assert_eq!(retain_pinned_clips(&mut clips), 2);
-        assert_eq!(clips.len(), 1);
-        assert!(clips[0].pin && clips[0].text == "pinned");
-        assert_eq!(retain_pinned_clips(&mut clips), 0);
+        let mut s = Isle { clips, leaf: 1, again: Some(ClipRetry::Text("a".into())), ..Default::default() };
+        assert_eq!(s.retain_pinned_clips(), 2);
+        assert_eq!(s.clips.len(), 1);
+        assert!(s.clips[0].pin && s.clips[0].text == "pinned");
+        assert_eq!(s.leaf, 0);
+        assert!(s.again.is_none());
+        assert_eq!(s.retain_pinned_clips(), 0);
+    }
+
+    #[test]
+    fn clear_clips_cancels_deferred_capture_but_keeps_pinned_image_copy_and_retry() {
+        let png = std::sync::Arc::new(vec![1, 2, 3]);
+        let mut clip = Clip::from_image(tasks::ClipImg {
+            hash: 1, w: 1, h: 1, png: png.clone(), thumb_w: 1, thumb_h: 1,
+            thumb_px: std::sync::Arc::new(vec![0; 4]),
+        });
+        clip.pin = true;
+        let mut s = Isle {
+            image_copy: Some((clip.id, 42)), clips: vec![clip],
+            again: Some(ClipRetry::Image(png.clone())), ..Default::default()
+        };
+        for removed in [0, 1] {
+            if removed > 0 { s.clips.push(Clip::new("other".into())); }
+            s.pending_clip_img = Some((1, 2, 3, 4));
+            s.win_v_pending_pick = Some(WinVPendingPick::Slot(0));
+            assert_eq!(s.pinned_image_copy(), Some(42));
+            assert_eq!(s.retain_pinned_clips(), removed);
+            assert!(s.pending_clip_img.is_none() && s.win_v_pending_pick.is_none());
+            assert!(matches!(&s.again, Some(ClipRetry::Image(img)) if std::sync::Arc::ptr_eq(img, &png)));
+        }
+        s.clips[0].pin = false;
+        assert_eq!(s.pinned_image_copy(), None);
+        assert_eq!(s.retain_pinned_clips(), 1);
+        assert!(s.again.is_none());
+    }
+
+    #[test]
+    fn precision_wheel_accumulates_only_in_the_same_zone_and_direction() {
+        use WheelAction::*;
+        let mut pending = None;
+        let mut step = |a, d| wheel_offset(&mut pending, a, d);
+        assert_eq!([-30; 4].map(|d| step(SwitchTab(true), d)), [0, 0, 0, 1]);
+        assert_eq!(step(SwitchTab(false), 240), -2);
+        assert_eq!(step(TurnLeaf(true), -90), 0);
+        assert_eq!(step(SwitchTab(true), -60), 0);
+        assert_eq!(step(SwitchTab(false), 60), 0);
+        assert_eq!(step(SwitchTab(false), 60), -1);
+        assert_eq!(step(TurnLeaf(true), -300), 2);
+        assert_eq!(step(Volume, -30), 0);
+        assert_eq!(step(TurnLeaf(true), -60), 0);
+        assert_eq!(step(Ignore, -30), 0);
+        assert_eq!(step(TurnLeaf(true), -60), 0);
     }
 
     #[test]
@@ -4204,6 +4289,13 @@ mod tests {
     #[test]
     fn island_press_guard_rejects_cross_frame_and_shifted_clips() {
         let snap = |open, page, leaf, win_v, inbox, hit, target| IslandPress { open, page, leaf, win_v, inbox, flash_pending: false, hit, target };
+        // 新条目在按住清空按钮时入库，同一按钮松手也不能删除新增内容。
+        let clear = |clips: &[Clip]| snap(true, A::Clips, 0, false, false, Some(Do::ClearClips), Some(clear_clips_target(clips)));
+        let mut clips = vec![Clip::new("before".into())];
+        let down = clear(&clips);
+        assert!(island_press_matches(Some(down), clear(&clips)));
+        push_clip(&mut clips, Clip::new("after".into()));
+        assert!(!island_press_matches(Some(down), clear(&clips)));
         // 正常按下并松开同一剪贴板条目
         let p = snap(true, A::Clips, 0, false, false, Some(Do::ClipDel(0)), Some(101));
         assert!(island_press_matches(Some(p), p));

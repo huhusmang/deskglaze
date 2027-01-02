@@ -226,7 +226,7 @@ impl Isle {
             (A::Sound, "output") if p.may("audio") && k < s.outs.len() => Do::Out(k),
             (A::Job(_) | A::Past, "job") if p.may("window") => Do::Focus(s.jobs.get(k)?.win),
             (A::Job(_) | A::Past, "past") if p.may("window") && k < s.past.len() => Do::Past(k),
-            (A::Shelf | A::Clips | A::Job(_) | A::Past, "leaf") if k < 2 => Do::Leaf(k == 1),
+            (A::Shelf | A::Clips | A::Job(_) | A::Past, "leaf") if k < 2 => Do::Leaf(if k == 1 { 1 } else { -1 }),
             (A::Shelf, "clear") if p.may("files") => Do::ClearFiles,
             (A::Shelf, "undo") if p.may("files") => Do::Unclear,
             (A::Shelf, "copy") if p.may("files") && p.may("clipboard") => Do::CopyFiles,
