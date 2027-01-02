@@ -20,11 +20,52 @@ pub struct El {
     /** 滑块的范围和一格 */ pub lo: f32, pub hi: f32, pub step: f32, /** 画布的逻辑宽度，0 是和实际一样 */ pub w: f32, pub draw: Vec<crate::canvas::Op>,
     /** 灵动岛展开时不要标题，面板里的画布也放上来 */ pub bare: bool,
     /** 输入框实时触发 input 事件且回车不清空 */ pub live: bool,
+    /** 普通输入框编辑现有内容，仅在编辑目标变化时载入。 */ pub prefill: Option<Box<Prefill>>,
     /** Select 以紧凑下拉按钮形式显示，并可与相邻按钮/下拉并排 */ pub drop: bool,
     /** 行内次要动作（右侧小按钮或 Shift+Enter）与 Ctrl+C 复制内容 */ pub aux_icon: u32, pub aux_act: String, pub aux_open: String, pub aux_args: String, pub copy: String,
     /** 行级预览动作（显式选行后按 Space 触发）与输入框选行变更、Esc 拦截回调（存在 sel_act 即启用默认不选行模式） */ pub preview_act: String, pub sel_act: String, pub esc_act: String,
     /** 子级缩进与左侧导引条 */ pub indent: bool,
     /** 仅在插件面板展示，避免将编辑表单的一部分放到岛上。 */ pub panel_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefill { id: String, text: String }
+
+impl Prefill {
+    pub fn new(id: &str, text: &str) -> Option<Box<Self>> {
+        // 无效或过长时忽略整项，避免截断后误存半行或让两个目标共用草稿。
+        if id.trim().is_empty() || id.chars().count() > 100 || text.chars().count() > 4096
+            || id.chars().chain(text.chars()).any(char::is_control) { return None; }
+        Some(Box::new(Self { id: id.into(), text: text.into() }))
+    }
+}
+
+/// 从新增框切到编辑时，暂存未提交的文字及列表位置。
+#[derive(Default)]
+pub struct PanelEdit {
+    id: String,
+    draft: String,
+    scroll: f32,
+}
+
+impl PanelEdit {
+    fn sync(&mut self, target: Option<&Prefill>, query: &mut String, scroll: &mut f32) -> bool {
+        if self.id == target.map_or("", |t| t.id.as_str()) { return false; }
+        if let Some(t) = target {
+            if self.id.is_empty() {
+                self.draft = std::mem::take(query);
+                self.scroll = *scroll;
+            }
+            self.id.clone_from(&t.id);
+            query.clone_from(&t.text);
+            *scroll = 0.0;
+        } else {
+            *query = std::mem::take(&mut self.draft);
+            *scroll = self.scroll;
+            self.id.clear();
+        }
+        true
+    }
 }
 
 /// 等插件更新面板最多多久（毫秒）
@@ -118,7 +159,7 @@ pub fn tag(k: &str) -> Option<Tag> {
 pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
 /// 只有文字、没有选项的元素
 pub fn blank(tag: Tag, r: &str) -> El {
-    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new(), preview_act: String::new(), sel_act: String::new(), esc_act: String::new(), indent: false, panel_only: false }
+    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, prefill: None, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new(), preview_act: String::new(), sel_act: String::new(), esc_act: String::new(), indent: false, panel_only: false }
 }
 fn read(tag: Tag, r: &str) -> Option<El> {
     let mut e = blank(tag, r);
@@ -349,7 +390,15 @@ impl App {
         let Some(id) = self.panel_id() else { return self.untimer(T_PANEL) };
         if !self.plugins.list.iter().any(|p| p.id == id && p.on) { self.untimer(T_PANEL); return self.close_pop(); }
         match self.plugins.view(&id) { Some(ms) => self.timer(T_PANEL, ms), None => self.untimer(T_PANEL) }
-        let typing = self.panel_input().is_some();
+        let input = self.plugins.list.iter().find(|p| p.id == id).and_then(|p| p.els().iter().find(|e| e.tag == Tag::Input));
+        let typing = input.is_some();
+        if let Some(p) = self.pop.as_mut() {
+            if p.panel_edit.sync(input.and_then(|e| e.prefill.as_deref()), &mut p.query, &mut p.scroll) {
+                p.go.cancel_wheel();
+                p.cursor = Default::default();
+                p.sel_all = false;
+            }
+        }
         // 表单已经关闭。取消或删除后不能把旧草稿带给下一个输入框。
         if let Some(p) = self.pop.as_mut().filter(|p| !typing && p.focus.as_deref() == Some("ime")) {
             p.clear_query();
@@ -379,10 +428,10 @@ impl App {
         let id = self.panel_id()?;
         self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).filter(|e| e.live && !e.sel_act.is_empty()).map(|e| e.sel_act.clone())
     }
-    /// 输入框自定义 Esc 动作名（仅看首个 live Input，存在时优先于清空输入与关闭面板）
+    /// 实时搜索或编辑现有内容时，Esc 可以先交给插件取消编辑。
     pub fn panel_esc_act(&self) -> Option<String> {
         let id = self.panel_id()?;
-        self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).filter(|e| e.live && !e.esc_act.is_empty()).map(|e| e.esc_act.clone())
+        self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).filter(|e| (e.live || e.prefill.is_some()) && !e.esc_act.is_empty()).map(|e| e.esc_act.clone())
     }
     /// 排队防抖发送实时输入事件
     pub fn panel_input_queue(&mut self) {
@@ -431,7 +480,8 @@ impl App {
         let live = self.panel_input_live().is_some();
         let sent = !live && self.panel_input().is_some_and(|a| a == act);
         let Some(p) = &mut self.pop else { return };
-        let t = if sent { std::mem::take(&mut p.query) } else { p.query.clone() };
+        // 编辑已有内容时等插件确认退出编辑再还原新增框，校验失败仍可继续修改。
+        let t = if sent && p.panel_edit.id.is_empty() { std::mem::take(&mut p.query) } else { p.query.clone() };
         self.plugins.act(self.ctl, &id, act, t.trim());
         self.draw_pop();
     }
@@ -836,6 +886,25 @@ fn fold(s: &str, w: f32, max: usize, width: impl Fn(&str) -> f32) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editing_a_row_keeps_typing_and_restores_the_previous_draft() {
+        let mut edit = PanelEdit::default();
+        let (mut text, mut scroll) = ("还没写完".to_string(), 350.);
+        let a = Prefill::new("1:1", "明早九点开会").unwrap();
+        let b = Prefill::new("1:2", "明早九点开会").unwrap();
+        assert!(edit.sync(Some(&a), &mut text, &mut scroll));
+        assert_eq!((text.as_str(), scroll), ("明早九点开会", 0.));
+        text = "明早十点开会".into();
+        assert!(!edit.sync(Some(&a), &mut text, &mut scroll));
+        assert_eq!(text, "明早十点开会");
+        assert!(edit.sync(Some(&b), &mut text, &mut scroll));
+        assert_eq!(text, "明早九点开会");
+        assert!(edit.sync(None, &mut text, &mut scroll));
+        assert_eq!((text.as_str(), scroll), ("还没写完", 350.));
+        assert!(!edit.sync(None, &mut text, &mut scroll));
+        assert!(Prefill::new("", "x").is_none());
+        assert!(Prefill::new("1:2", &"字".repeat(4097)).is_none());
+    }
     #[test]
     fn folding() {
         let f = |s: &str, w: usize, max| fold(s, w as f32, max, |t| t.chars().count() as f32);

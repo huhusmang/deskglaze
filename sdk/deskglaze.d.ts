@@ -44,7 +44,9 @@ type DGSurface = DGChrome & {page:DGSurfacePage;top:number;idle:string[];accent?
 type DGRegion = DGRect & ({act:string;bind?:never}|{bind:string;act?:never});
 type DGSnapshot = {version:1;surface?:DGSurface;provider:string;rev:number;focus:string;width:number;height:number;expanded:boolean;activities:(DGActivity & {id:string;canvas:boolean})[]};
 type DGFrame = DGChromeFrame & {rev:number;status?:string;bodyHeight?:number;body?:string[];controls?:DGRegion[];bg?:string;radius?:number;draw?:string[];compact?:string[];header?:string[];buttons?:(DGRect & {act:string})[]};
-type DGControl = DGItem & {tag?:string;type?:string;id?:string;panel_only?:boolean;children?:DGControl[];items?:unknown[];onClick?:(e:DGAction)=>void;draw?:string[]};
+type DGControl = DGItem & {tag?:string;type?:string;id?:string;panel_only?:boolean;children?:DGControl[];items?:unknown[];onClick?:(e:DGAction)=>void;draw?:string[];
+  /** For non-live inputs. Change edit_id to load a different draft. */
+  edit_id?:string;prefill?:string;esc_act?:string};
 type DGNotice={id?:string;title:string;sub?:string;icon?:string;sound?:string;actions?:{text:string;act:string}[]};
 type DGService={id:string;name:string;version:number};
 type DGSound={id:number;pause():Promise<void>;resume():Promise<void>;setVolume(value:number):Promise<void>;stop():Promise<void>};
@@ -91,7 +93,8 @@ declare const desk: {
   on(event:'spectrum',options:DGSpectrumOptions,fn:(frame:DGSpectrumFrame)=>unknown):()=>void;
   on(event:string,fn:(e:any)=>unknown):()=>void;
   bar(value:DGItem|null):void;bar(name:string,value:DGItem|null):void;
-  sub(text:string):void;menu(items:DGItem[]):void;panel(value:DGControl[]|DGControl):void;
+  sub(text:string):void;menu(items:DGItem[]):void;
+  panel:{(value:DGControl[]|DGControl):void;readonly supportsPrefill?:boolean};
   island(value:DGActivity|null):void;island(name:string,value:DGActivity|null):void;
   islandHost:{render(frame:DGFrame|null):void;onChange(fn:(s:DGSnapshot)=>void):()=>void;focus(id:string):Promise<boolean>};
   control(value:DGItem|null):void;layer:{(name:string,value:DGLayer|null):void;

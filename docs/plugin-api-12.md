@@ -36,6 +36,17 @@ const offSpectrum = desk.media.onSpectrum({bands:32, fps:30}, frame => {
 desk.on("unload", () => { offView(); offMusic(); offSpectrum(); });
 ```
 
+## 面板内修改已有文字
+
+可用 `desk.panel.supportsPrefill === true` 检测支持情况。此功能与清单的 API 版本无关。普通单行输入框同时传入 `edit_id` 和 `prefill` 后，宿主在进入编辑或切换目标时载入原文。同一目标重新绘制面板会保留当前输入和选区。
+
+```js
+desk.panel([{tag: 'input', act: 'save', text: '修改后按回车',
+  edit_id: 'note-3-line-2', prefill: '明天上午九点开会', esc_act: 'cancel'}]);
+```
+
+回车发送 `save` 动作，按 Esc 发送 `cancel`。插件保存成功或取消后，重新显示不带这两个字段的输入框，即可恢复开始编辑前的草稿。保存失败时可继续显示同一目标供用户修改。标识应为 1 到 100 个字符的非空字符串，原文最多 4096 个字符，两者均不能包含控制字符。实时搜索框（`live`）不使用预填。
+
 ## 图层可见性
 
 `desk.layer.onVisibility(fn)` 与 `desk.on("layer.visibility", fn)` 需要 `layer` 权限。订阅时收到自己已有图层的状态，创建、移除、切换屏幕或可见状态改变时再次收到。返回的函数用于退订。

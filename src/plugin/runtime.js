@@ -154,6 +154,7 @@ function panel(value) {
   if(!value || typeof value!=="object")throw TypeError("panel");
   renderPanel();
 }
+panel.supportsPrefill = true;
 function dialog(title,items) {
   if(overlay)overlay.finish(null);
   return new Promise(resolve=>{

@@ -456,6 +456,7 @@ pub struct Popup {
     pub mixer: Option<crate::mixer::Mixer>,
     pub max: f32,
     pub query: String,
+    pub panel_edit: crate::panel::PanelEdit,
     pub month: i32,
     /// 日历里选中的日期（1970-01-01 起的天数）；None 是今天
     pub cal_day: Option<i64>,
@@ -601,7 +602,7 @@ impl Popup {
     pub fn new(kind: Kind, surf: Surface, at: At) -> Popup {
         let go = crate::glide::Glide::default();
         go.still.set(!crate::fade::on());
-        Popup { layer_watch: None, search_light: None, row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], switcher_text: Default::default(), preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
+        Popup { layer_watch: None, search_light: None, row_heights: Default::default(), note_rects: Default::default(), departures: Default::default(), visible_h: 0, hover_only: false, quiet: kind.quiet(), kind, surf, at, go, stale: false, bit: false, tall: Default::default(), hits: vec![], mouse: (-1.0, -1.0), scroll: 0.0, tab: 0, donors: Default::default(), category: None, stars_expanded: false, control_rail: Default::default(), mixer: None, max: 0.0, glance: None, glancing: 0, pull: None, query: String::new(), panel_edit: Default::default(), month: 0, cal_day: None, cal_src: String::new(), cal_auth: false, prefs_pressed: false, moved: None, drag: None, slid: None, sent: None, carry: None, apps_drag: None, apps_drag_cancel: false, apps_catalog: None, grip: None, folder: None, folder_scroll: 0.0, folder_max: 0.0, tip_key: String::new(), tip_ready: false, sel_all: false, cursor: Cursor::default(), child: None, child_at: None, thumbs: vec![], switcher_text: Default::default(), preview_bitmaps: Default::default(), fade: crate::fade::Fade::new(), sel: 0, page: None, pick: 0, shop: String::new(), plug: String::new(), store_scroll: 0.0, focus: None, draft: None, min: false, zoom: false, grab: (0, 0), back: at, sec: 0, find: String::new(), found: vec![], finding: false, guide: None, new_features: false, base: R::new(0.0, 0.0, 0.0, 0.0), from: 0, skip_move: None }
     }
     pub fn hover_amount(&self, g: &Gfx, r: R, hot: bool) -> f32 {
         if g.dry.get() { return 0.0; }
@@ -3401,7 +3402,7 @@ impl App {
             (VK_RETURN, Kind::Apps) if p.page.is_some() => self.group_named(),
             (VK_ESCAPE, Kind::Apps) if p.folder.is_some() => { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; p.sel = 0; self.draw_pop(); }
             (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.clear_query(); (p.scroll, p.sel) = (0.0, 0); self.draw_pop(); }
-            (VK_ESCAPE, Kind::Panel(_)) if panel_live && esc_act.is_some() => {
+            (VK_ESCAPE, Kind::Panel(_)) if esc_act.is_some() => {
                 if let Some(a) = esc_act { return self.panel_set(&a, ""); }
             }
             (VK_ESCAPE, Kind::Panel(_)) if panel_live && !p.query.is_empty() => {
@@ -3610,18 +3611,17 @@ impl App {
                     if SPACE_ATE.with(|b| if b.get() == Some(hw) { b.set(None); true } else { false }) { return; }
                 }
                 if c == 1 {
-                    if live_panel { p.sel_all = !p.query.is_empty(); self.draw_pop(); }
+                    p.sel_all = !p.query.is_empty();
+                    self.draw_pop();
                     return;
                 }
                 if c == 3 {
-                    if live_panel {
-                        if p.sel_all || p.cursor.selected(&p.query) {
-                            p.edit_query(Edit::Copy);
-                        } else if p.sel > 0 || !stale && !opt_sel {
-                            let idx = if p.sel > 0 { p.sel - 1 } else { 0 };
-                            let copy = self.panel_nav.borrow().get(idx).map(|n| n.copy.clone()).unwrap_or_default();
-                            if !copy.is_empty() { tasks::copy_text(&copy); }
-                        }
+                    if p.sel_all || p.cursor.selected(&p.query) {
+                        p.edit_query(Edit::Copy);
+                    } else if live_panel && (p.sel > 0 || !stale && !opt_sel) {
+                        let idx = if p.sel > 0 { p.sel - 1 } else { 0 };
+                        let copy = self.panel_nav.borrow().get(idx).map(|n| n.copy.clone()).unwrap_or_default();
+                        if !copy.is_empty() { tasks::copy_text(&copy); }
                     }
                     return;
                 }

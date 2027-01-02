@@ -286,6 +286,12 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
         if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop" | "indent" | "panel_only") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
     }
+    if tag == panel::Tag::Input && !e.live {
+        let string = |k| get(o, k)?.GetString().ok().map(|s| s.to_string());
+        if let (Some(id), Some(value)) = (string("edit_id"), string("prefill")) {
+            e.prefill = panel::Prefill::new(&id, &value);
+        }
+    }
     e
 }
 /// 放在哪块屏：见 view::tag；写 null 是主位
@@ -1547,6 +1553,20 @@ mod tests {
         assert!(!o.only_island_frame());
     }
     fn out(s: &str) -> Out { match parse(s).unwrap().what { What::Out(o) => *o, x => panic!("{x:?}") } }
+    #[test]
+    fn prefill_requires_a_named_non_live_input() {
+        let v = out(r#"{"t":"out","id":"notes","ui":[
+            {"tag":"input","edit_id":"2:3","prefill":"周一下午见 ☕","esc_act":"cancelEdit"},
+            {"tag":"row","edit_id":"x","prefill":"no"},
+            {"tag":"input","edit_id":"x","prefill":"no","live":true},
+            {"tag":"input","prefill":"no"},
+            {"tag":"input","edit_id":"x","prefill":42},
+            {"tag":"input","edit_id":"x","prefill":"a\nb"}
+        ]}"#).ui.unwrap();
+        assert_eq!(v[0].prefill, panel::Prefill::new("2:3", "周一下午见 ☕"));
+        assert_eq!(v[0].esc_act, "cancelEdit");
+        assert!(v[1..].iter().all(|e| e.prefill.is_none()));
+    }
     /// 分栏摊平成文字写法的顺序，画布指令可以一条一个
     #[test]
     fn widgets() {
