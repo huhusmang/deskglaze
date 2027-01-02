@@ -62,6 +62,7 @@ API 10 的 `provides=island-host` 插件可以在 `plugin.ini` 中声明以下�
 
 - 新版宿主在剪贴板页提供 `filter`（0 全部、1 文字、2 图片、3 文件、4 固定）、`hasQuery`、`editing` 和 `filesEnabled`。旧版没有 `filter` 时保留原有布局。`filter.0` 至 `filter.4` 切换分类，`find` 标记搜索框区域，`reset` 清除搜索词。宿主在框内绘制输入文字，搜索词只在本机内存中处理。收起或换页签会重置筛选。
 - 筛选后，`at` 和 `total` 描述匹配结果的分页。`copy.N`、`pin.N` 和 `remove.N` 仍使用条目的 `index`。`canClear` 为真时，可用 `askclear` 请求清除。`confirmClear` 为真时显示红色的 `confirmclear` 按钮。五秒内再次点击将清除当前筛选条件下各页的未固定记录。切换分类、输入或收到新记录会取消确认。
+- 用 `clip_files_set=hist_files | 同时记录复制的文件 | switch 0` 声明文件记录开关，并绑定 `flash_hist_files={@hist_files}`。该声明和 `set` 使用相同的字段格式，支持 `clip_files_set.en` 等本地化标签和 `when` 条件。DeskGlaze 0.2.8–0.3.1 会忽略这个开关，继续使用原有剪贴板。
 - 仅在用户开启 `flash_hist=1` 和 `flash_hist_files=1`，且提供者获授 `clipboard` 与 `files` 权限时，宿主才记录复制的文件。文件历史默认关闭。每次最多 128 个路径，合计最多 65,536 个 UTF-16 单元，超限整组跳过。宿主仅在内存中保存路径，传给提供者的 `text` 是首个文件名，`files` 为文件数。点击 `copy.N` 将整组按文件复制，原始剪切标志不会重放。关闭记录后会清除此类历史。
 - 从 Win + V 快选进入搜索后，数字键用于输入，选择结果仅复制。回车结束输入并保留筛选，Esc 清空搜索词并结束输入。
 

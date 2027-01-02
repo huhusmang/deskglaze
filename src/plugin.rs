@@ -538,14 +538,14 @@ impl Plugin {
         };
         const PROVIDER_FIELD_LIMIT: usize = 64;
         let field_limit = if p.is_provider() { PROVIDER_FIELD_LIMIT } else { 32 };
-        // 旧版不识别 bar_font_set，继续显示原有设置，不会多出无效的字号控件。
-        for f in lines().filter(|l| matches!(l.0, "set" | "bar_font_set")).filter_map(|l| field(l.1)) {
+        // 旧版忽略专用设置声明，避免显示尚不支持的字号或剪贴板文件开关。
+        for f in lines().filter(|l| matches!(l.0, "set" | "bar_font_set" | "clip_files_set")).filter_map(|l| field(l.1)) {
             if p.fields.len() == field_limit { break; }
             if !p.fields.iter().any(|x| x.key == f.key) { p.fields.push(f); }
         }
         // 按设置键分别覆盖，当前语言优先于英文。
         for lang in crate::lang::fallback_en(code).then_some("en").into_iter().chain([code]) {
-            for (_, v) in lines().filter(|l| matches!(l.0.split_once('.'), Some(("set" | "bar_font_set", tag)) if tag == lang)) {
+            for (_, v) in lines().filter(|l| matches!(l.0.split_once('.'), Some(("set" | "bar_font_set" | "clip_files_set", tag)) if tag == lang)) {
                 if let Some(f) = field(v) { if let Some(x) = p.fields.iter_mut().find(|x| x.key == f.key) { *x = f; } }
             }
         }
@@ -624,7 +624,7 @@ impl Plugin {
             (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
         let mut auto_font = false;
-        for (k, v) in lines().filter(|l| !matches!(l.0.split('.').next().unwrap_or(""), "set" | "bar_font_set" | "def" | "when" | "about" | "note" | "news")) {
+        for (k, v) in lines().filter(|l| !matches!(l.0.split('.').next().unwrap_or(""), "set" | "bar_font_set" | "clip_files_set" | "def" | "when" | "about" | "note" | "news")) {
             let k = match k.split_once('.') {
                 Some((k, c)) if localized(k) == Some(c) => k,
                 Some(_) => continue,
@@ -2201,6 +2201,19 @@ mod tests {
         hide.cover_hide = false;
         assert!(hide.dock_visible(false));
     }
+    #[test]
+    fn file_history_settings_require_host_support_and_explicit_opt_in() {
+        let src = "name=岛\napi=11\nprovides=island-host\npermissions=island,clipboard,files\nflash_hist_files={@hist_files}\nset=hist | 记录 | switch 1\nclip_files_set=hist_files | 文件 | switch 0\nclip_files_set.en=hist_files | Files | switch 0\nwhen=hist_files:hist=1";
+        let parse = |lang, sets: &[_]| Plugin::parse_in(lang, "island", PathBuf::new(), src.into(), sets);
+        let en = parse("en", &[]);
+        assert_eq!(en.fields[1].name, "Files");
+        assert!(!en.ext.island.as_ref().unwrap().enabled("hist_files"));
+        let zh = parse("zh", &[("island".into(), "hist_files".into(), "1".into())]);
+        assert_eq!(zh.fields[1].name, "文件");
+        assert!(zh.ext.island.as_ref().unwrap().enabled("hist_files"));
+        assert!(!zh.field_shown(&zh.fields[1], |_| Some("0".into())));
+    }
+
     #[test]
     fn menu_bar_font_uses_plugin_settings_and_can_follow_the_bar() {
         let src = "stack=1\nbar_font_auto={@follow}\nbar_font={@size}\nbar_font_set=follow | 跟随 | switch 1\nbar_font_set.en=follow | Follow | switch 1\nbar_font_set=size | Size | slider 8 22 1 13 px\nwhen=size:follow=0";
