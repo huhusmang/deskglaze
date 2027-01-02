@@ -95,12 +95,23 @@ fn check_layer_menu(source: isize) -> bool {
         let watch = p.layer_watch.as_ref().unwrap();
         assert_eq!(watch.source, source);
         let popup::Kind::Menu(items) = &p.kind else { panic!("不是菜单") };
-        let row = p.find(&|act| matches!(act, popup::Act::PlugSub(_))).map(|r|
-            (((r.x + r.w / 2.) * a.scale) as i32, ((r.y + r.h / 2.) * a.scale) as i32));
-        assert_eq!(row.is_some(), items.iter().any(|m| matches!(m.act, popup::Act::PlugSub(_))));
-        menu = Some((p.surf.hwnd.0 as isize, watch.input.clone(), items.clone(), p.at, a.at, row));
+        menu = Some((p.surf.hwnd.0 as isize, watch.input.clone(), items.clone(), p.at, a.at));
     }));
-    let (root, input, items, at, view, row) = menu.unwrap();
+    let (root, input, items, at, view) = menu.unwrap();
+    let submenu = items.iter().position(|m| matches!(m.act, popup::Act::PlugSub(_)));
+    let hover_submenu = |h, index: usize| {
+        let mut row = None;
+        with(|a| a.at_view(view, |a| {
+            // 重开后滚动位置会复位。借助键盘选中逻辑把长菜单的目标行滚进视口。
+            let p = a.pop.as_mut().unwrap();
+            if p.max > 0. { p.sel = index + 1; a.draw_pop(); }
+            let r = a.pop.as_ref().unwrap().find(&|act| matches!(act, popup::Act::PlugSub(_))).expect("可见的子菜单入口");
+            row = Some((((r.x + r.w / 2.) * a.scale) as i32, ((r.y + r.h / 2.) * a.scale) as i32));
+        }));
+        let (x, y) = row.unwrap();
+        emit(Ev::Move(h, x, y));
+        pump(260);
+    };
     let check = |open: bool, child: bool| with(|a| a.at_view(view, |a| {
         assert_eq!(a.pop.is_some(), open);
         assert_eq!(a.pop.as_ref().is_some_and(|p| p.child.is_some()), child);
@@ -111,9 +122,8 @@ fn check_layer_menu(source: isize) -> bool {
     assert!(!input.escape(root));
     pump(80);
     check(true, false);
-    if let Some((x, y)) = row {
-        emit(Ev::Move(root, x, y));
-        pump(260);
+    if let Some(i) = submenu {
+        hover_submenu(root, i);
         with(|a| a.at_view(view, |a| {
             let child = a.pop.as_ref().unwrap().child.as_ref().expect("悬浮展开子菜单");
             input.click(child.surf.hwnd.0 as isize, false);
@@ -146,9 +156,8 @@ fn check_layer_menu(source: isize) -> bool {
     pump(200);
     check(true, false);
     let (next, active) = current();
-    if let Some((x, y)) = row {
-        emit(Ev::Move(next, x, y));
-        pump(260);
+    if let Some(i) = submenu {
+        hover_submenu(next, i);
         check(true, true);
         assert!(active.escape(0));
         pump(100);
@@ -169,7 +178,7 @@ fn check_layer_menu(source: isize) -> bool {
     check(true, false);
     reopen();
     check(false, false);
-    row.is_some()
+    submenu.is_some()
 }
 
 /// 模拟长列表和窄屏，不读写实际应用的音量。
