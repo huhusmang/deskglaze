@@ -405,10 +405,14 @@ pub struct Island {
     full: (f32, f32),
     /// 音乐条的位置（窗口内逻辑坐标）；live 时由单独的小图层绘制，岛本身不用跟着每帧重画
     pub eq: Option<R>,
+    /// 气泡压住音柱时改在岛内绘制，记录最近一帧的时间以限制整岛重绘频率。
+    pub(crate) inline_meter_at: Option<Instant>,
     /// 按下时的进度条。插件换帧会暂时清空命中区域，拖动期间仍按原范围计算。
     drag: Option<R>,
     /// 松手时的进度只保留到插件交回新画面。
     released_seek: Option<f32>,
+    /// 只记录进度条的悬浮反馈，悬浮本身不改变播放位置。
+    seek_hover: Option<surface::SeekHover>,
     pub live: bool,
     /// 音乐条的颜色：随岛是黑底还是融入顶栏而变
     pub beat_c: C,
@@ -426,6 +430,13 @@ pub struct Island {
 impl Island {
     pub fn seek_fraction(&self) -> Option<f32> {
         Some(seek_at(self.drag?, self.mouse?.0))
+    }
+    fn set_seek_hover(&mut self, hover: Option<surface::SeekHover>) {
+        let hand = hover.is_some_and(|h| h.active());
+        if hand != self.seek_hover.is_some_and(|h| h.active()) {
+            settings::edge(self.surf.hwnd.0 as isize, None, hand);
+        }
+        self.seek_hover = hover;
     }
     // 截图提示可以从 flash 移到展开页底部的 tip，只有正在进行的手势需要避让。
     fn busy_for_clips(&self) -> bool {
@@ -452,7 +463,7 @@ impl Island {
     }
     pub fn new(scale: f32, glass: Option<&Gfx>) -> windows::core::Result<Island> {
         let surf = Self::surface(scale, glass)?;
-        Ok(Island { surf, frosted: glass.is_some(), go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, drag: None, released_seek: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
+        Ok(Island { surf, frosted: glass.is_some(), go: motion::Fade::new(), cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, peek: false, wait_exit: false, passing: false, mouse: None, hits: vec![], acts: vec![], flash: None, tip: None, inbox: Default::default(), key: false, wait: vec![], over: None, aim: None, leaving: false, slide: None, resources: Default::default(), tween: None, last: None, vel: (0.0, 0.0), springy: true, motion: Motion::DEFAULT, line_motion: false, motion_layer: None, requested: None, pending_layout: None, measured: None, resizing_page: false, outgoing: None, full: (0.0, 0.0), eq: None, inline_meter_at: None, drag: None, released_seek: None, seek_hover: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None, preview: None, hover_clip_id: None, preview_pending_id: None, preview_bmp: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
     /// 正显示着提示
@@ -461,6 +472,8 @@ impl Island {
     pub fn turning(&self) -> bool { self.pending_layout.is_some() || self.go.active() }
     /// 画布重建时释放设备相关的图像
     pub fn forget_resources(&mut self) {
+        self.set_seek_hover(None);
+        self.inline_meter_at = None;
         self.resources = Default::default();
         self.motion_layer = None;
         self.preview_bmp = None;
@@ -1112,6 +1125,7 @@ impl App {
                 i.slide = None;
                 i.drag = None;
                 i.released_seek = None;
+                i.set_seek_hover(None);
                 i.grab = None;
                 i.over = None;
                 i.aim = None;
@@ -1119,6 +1133,7 @@ impl App {
                 i.tween = None;
                 i.vel = (0.,0.);
                 i.eq = None;
+                i.inline_meter_at = None;
             }
         }
         let frost = want && self.isle_opt("material") == 3;
@@ -2772,7 +2787,10 @@ impl App {
         let eq = std::cell::Cell::new(None);
         let live = i.live && !i.moving();
         if interactive || !big || !i.open || !matches!(act, A::Music(_)) { i.released_seek = None; }
-        let preview = i.seek_fraction().or(i.released_seek);
+        let drag = i.seek_fraction();
+        let preview = drag.or(i.released_seek);
+        let mut seek_hover = None;
+        let mut inline_meter = false;
         // 只有一处能每帧跳动，并排时其余的停在这一刻
         let beats = |g: &Gfx, q: R, color: C| {
             let first = eq.get().is_none();
@@ -2871,7 +2889,7 @@ impl App {
         } else { pairs.clone().find_map(|pair|pair.anchor(r,p)).unwrap_or(r) };
         let words = big && i.open && matches!(act, A::Music(_)) && provider.is_some_and(|p| p.may("media"))
             && frame.is_some_and(|f| f.layers.iter().any(|l| l.source == plugin::Resource::Words));
-        let cache = !crate::raster::active() && big && (i.moving() || i.go.active() || words) && !matches!(act,A::Plug(_));
+        let cache = !crate::raster::active() && big && (i.moving() || i.go.active() || words || i.seek_hover.is_some()) && !matches!(act,A::Plug(_));
         let height = r.h - HEAD - header - if tip.is_some() { TIP } else { 0. };
         let layer = surface::MotionLayer::prepare(&mut i.motion_layer,g,frame.filter(|_|cache),r.w,height,header,s).cloned();
         let rad = shape.h / 2.0 * (1.0 - corner) + rad.min(shape.h / 2.0) * corner;
@@ -2882,6 +2900,7 @@ impl App {
             i.surf.glass((k > 0. && base.a > 0.).then_some(plate), rad, g.blur * k);
         }
         let presented = i.surf.try_draw_in(g, 255, None, |g| {
+            let mut seek_tip = None;
             let notch = notch && k > 0.0;
             if k < 1.0 {
                 let span = (line_box.0 + line_box.0.min(120.)).min(w);
@@ -3042,8 +3061,9 @@ impl App {
                             for &(index,rect) in &f.shell.logos {
                                 if let (Some(q),Some(logo))=(chrome::region(region,rect,1.),logos.get(index)) {logo.draw(g,q);}
                             }
-                            let mut drawn_controls: Vec<(R, Do)> = Vec::new();
-                            for c in f.controls.iter().filter(|c| interactive || preview.is_some() && c.bind == "seek" || c.bind == "volume") {
+                            let mut drawn_controls = Vec::new();
+                            let keep_seek = i.open && (preview.is_some() || i.seek_hover.is_some());
+                            for c in f.controls.iter().filter(|c| interactive || keep_seek && c.bind == "seek" || c.bind == "volume") {
                                 let [cx,cy,w,h]=c.rect;
                                 let q=R::new(region.x+cx,region.y+cy,w.min(region.w-cx),h.min(region.h-cy));
                                 if q.w<=0. || q.h<=0. {continue;}
@@ -3059,15 +3079,21 @@ impl App {
                                     let Some(d) = d else {continue};
                                     d
                                 };
-                                if let (Do::Seek, Some(p)) = (d, preview) {
-                                    surface::draw_seek(g, &f.body, c.rect, q, p, base, vol);
-                                }
-                                drawn_controls.push((q, d));
+                                drawn_controls.push((q, d, c.rect));
                             }
-                            let top_over = if interactive { drawn_controls.iter().rposition(|(q, _)| over(*q)) } else { None };
-                            for (idx, (q, d)) in drawn_controls.into_iter().enumerate() {
+                            let top_over = if interactive && drag.is_none() { drawn_controls.iter().rposition(|(q, ..)| over(*q)) } else { None };
+                            for (idx, (q, d, rect)) in drawn_controls.into_iter().enumerate() {
                                 // 沿用旧画面预览进度，不恢复旧按钮的点击区域。
-                                if top_over == Some(idx) {
+                                if d == Do::Seek {
+                                    let old = i.seek_hover.filter(|h| h.track == q);
+                                    let hot = top_over == Some(idx) || (!interactive && old.is_some_and(|h| h.active()) && over(q));
+                                    let at = drag.or_else(|| mouse.filter(|_| hot && i.slide.is_none()).map(|m| seek_at(q, m.0)));
+                                    let hover = surface::SeekHover::update(q, at, old, calm);
+                                    if hover.is_some() || preview.is_some() {
+                                        seek_hover = hover;
+                                        seek_tip = surface::draw_seek(g, &f.body, rect, q, preview, hover, base, vol);
+                                    }
+                                } else if top_over == Some(idx) {
                                     let (rad, tint) = if matches!(d, Do::Clip(_)) { (11., rgba(0xFFFFFF, 0.10)) } else { (8., faint) };
                                     g.fill(q, rad, tint);
                                 } else if d == Do::Vol && (i.slide.is_some() || (!interactive && over(q))) {
@@ -3183,10 +3209,28 @@ impl App {
                     }
                 }
             }
+            // 时间气泡要高于封面和逐字歌词，不能被插件的原生图层盖住。
+            if let Some(tip) = seek_tip {
+                if let Some(q) = tip.rect(g, shape) {
+                    // 音柱通常是独立的顶层窗口。与气泡相交时暂时画回岛内。
+                    if let Some(meter) = eq.get().filter(|m| m.x < q.x + q.w && m.x + m.w > q.x
+                        && m.y < q.y + q.h && m.y + m.h > q.y) {
+                        // 保留 eq，让音频采样继续；只暂停独立窗口的绘制。
+                        inline_meter = true;
+                        if live { bars(g, meter, &level, beat_color.get()); }
+                    }
+                    tip.paint(g, q, show * turn);
+                }
+            }
         });
         drop(pairs);
         if i.moving() && (!i.open || !interactive) { hits.clear(); acts.clear(); }
-        if presented { (i.hits, i.acts) = (hits, acts); }
+        if presented {
+            (i.hits, i.acts) = (hits, acts);
+            i.set_seek_hover(seek_hover);
+            i.inline_meter_at = inline_meter.then(Instant::now);
+        }
+        let seek_fading = i.seek_hover.is_some_and(|h| !h.active());
         // Keep the meter subscription while resizing. The overlay itself is suppressed by beat_tick.
         if !i.moving() {
             let changed = i.eq.is_some() != eq.get().is_some();
@@ -3195,8 +3239,10 @@ impl App {
             if changed { self.anim(); }
         }
         if grew { self.island_grew(); }
-        // 仅在歌词可见时刷新岛内的演唱进度，不触发 JS、Dock 或顶栏刷新。
-        if (compact_words && !calm)
+        // 仅重绘岛内的淡出与演唱进度，不触发 JS、Dock 或顶栏刷新。
+        if seek_fading {
+            self.timer(T_WORDS, 16);
+        } else if (compact_words && !calm)
             || (words && media::get(|n| n.playing && n.word_progress().is_some()).unwrap_or(false)) {
             self.timer(T_WORDS, 33);
         }
@@ -3299,8 +3345,11 @@ impl App {
         }
         let m = i.surf.to_logical(x, y);
         let (was, first) = (i.mouse.and_then(|m| i.hit(m)), i.mouse.is_none());
+        let moved_x = i.mouse.is_none_or(|p| p.0 != m.0);
         i.mouse = Some(m);
         let hit = i.hit(m);
+        let seek_move = (moved_x && hit == Some(Do::Seek))
+            || (frame_pending && i.seek_hover.is_some_and(|h| h.active()));
         // 剪贴板图片卡悬停 180ms 弹出岛下大图预览；过渡空点击区刷新期间保留悬停身份等待新帧复核
         let keep_transitional_hover = frame_pending && i.hits.is_empty() && i.hover_clip_id.is_some();
         let over_img = if keep_transitional_hover {
@@ -3339,19 +3388,26 @@ impl App {
         }
         else if returned { self.untimer(T_ISLE); }
         // The compositor tick already paints hover feedback during a transition.
-        if (hit != was || line) && !self.island.as_ref().is_some_and(|i| i.moving() || i.turning()) {
+        if (hit != was || line || seek_move) && !self.island.as_ref().is_some_and(|i| i.moving() || i.turning()) {
             self.island_draw();
+        }
+    }
+    /// 被别的窗口抢走鼠标捕获时取消拖动，不向播放器提交位置。
+    pub(crate) fn island_cancel_seek(&mut self) {
+        if self.island.as_mut().is_some_and(|i| i.drag.take().is_some()) {
+            self.island_leave();
         }
     }
     pub fn island_leave(&mut self) {
         self.isle_preview_hide();
         let Some(i) = &mut self.island else { return };
         if i.drag.is_some() || i.slide.is_some() { return; }
+        let was_seeking = i.seek_hover.is_some_and(|h| h.active());
         i.mouse = None;
         let leave = i.motion.leave;
         self.hold_notice();
         self.timer(T_ISLE, leave);
-        if self.isle_line() { self.island_draw(); }
+        if was_seeking || self.isle_line() { self.island_draw(); }
     }
     /// 停留 → 展开；离开 → 收起
     pub fn island_settle(&mut self) {
